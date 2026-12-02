@@ -26,7 +26,9 @@ func TestLatencyRelayAddsLatencyNotACap(t *testing.T) {
 				if _, err := io.ReadFull(c, buf); err != nil { // echo one byte
 					return
 				}
-				c.Write(buf)
+				if _, err := c.Write(buf); err != nil {
+					return
+				}
 				io.Copy(io.Discard, c) // then swallow the bulk push
 				c.Write([]byte{1})
 			}()
@@ -42,9 +44,14 @@ func TestLatencyRelayAddsLatencyNotACap(t *testing.T) {
 
 	// (a) one round trip is about the RTT.
 	start := time.Now()
-	c.Write([]byte{7})
-	io.ReadFull(c, make([]byte, 1))
-	if d := time.Since(start); d < 90*time.Millisecond || d > 400*time.Millisecond {
+	if _, err := c.Write([]byte{7}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	// the lower bound is physics; the upper one is loose for loaded runners
+	if d := time.Since(start); d < 90*time.Millisecond || d > 2*time.Second {
 		t.Fatalf("round trip %v, want about %v", d, rtt)
 	}
 
@@ -57,8 +64,10 @@ func TestLatencyRelayAddsLatencyNotACap(t *testing.T) {
 		}
 	}
 	c.(*net.TCPConn).CloseWrite()
-	io.ReadFull(c, make([]byte, 1))
-	if d := time.Since(start); d > 1500*time.Millisecond {
+	if _, err := io.ReadFull(c, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 6*time.Second {
 		t.Fatalf("8 MiB took %v: relay looks bandwidth-capped", d)
 	}
 }

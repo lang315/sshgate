@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -47,17 +46,19 @@ func TestTransferSpeed(t *testing.T) {
 	dir := filepath.Join(srcRoot, "small")
 	for i := 0; i < 10; i++ {
 		dir = filepath.Join(dir, "d"+strconv.Itoa(i))
-		os.MkdirAll(dir, 0o755)
+		must(t, os.MkdirAll(dir, 0o755))
 		for j := 0; j < 10; j++ {
 			b := make([]byte, 4<<10)
-			rand.Read(b)
-			os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d", j)), b, 0o644)
+			_, err := rand.Read(b)
+			must(t, err)
+			must(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d", j)), b, 0o644))
 		}
 	}
-	os.MkdirAll(filepath.Join(srcRoot, "large"), 0o755)
+	must(t, os.MkdirAll(filepath.Join(srcRoot, "large"), 0o755))
 	big := make([]byte, 64<<20)
-	rand.Read(big)
-	os.WriteFile(filepath.Join(srcRoot, "large", "big.bin"), big, 0o644)
+	_, err := rand.Read(big)
+	must(t, err)
+	must(t, os.WriteFile(filepath.Join(srcRoot, "large", "big.bin"), big, 0o644))
 	big = nil
 	loads := []struct {
 		name  string
@@ -86,17 +87,17 @@ func TestTransferSpeed(t *testing.T) {
 							t.Fatal(err)
 						}
 						home := filepath.Join(fx.root, "home")
-						var checkDir string            // where the transferred tree must end up
-						var timed func() time.Duration // runs the transfer, returns the run's duration only
+						var checkDir string     // where the transferred tree must end up
+						var timed func() phases // runs the transfer, returns its timings
 						var remoteSrc, localDest string
 						if dirn == "upload" {
-							os.MkdirAll(filepath.Join(home, "dst"), 0o755)
+							must(t, os.MkdirAll(filepath.Join(home, "dst"), 0o755))
 							checkDir = filepath.Join(home, "dst")
 						} else {
 							copyTree(t, filepath.Join(srcRoot, ld.name), filepath.Join(home, "src", ld.name))
 							remoteSrc = "/home/src/" + ld.name
 							localDest = filepath.Join(proj, "out")
-							os.MkdirAll(localDest, 0o755)
+							must(t, os.MkdirAll(localDest, 0o755))
 							checkDir = localDest
 						}
 						switch path + "/" + dirn {
@@ -109,13 +110,22 @@ func TestTransferSpeed(t *testing.T) {
 						case "ai/download":
 							timed = aiRun(t, fx, TransferRequest{Client: "bench", Server: "fs", Op: files.OpDownload, Root: proj, Local: []string{"out"}, Remote: []string{remoteSrc}, TimeoutSec: 3600})
 						}
-						secs := timed().Seconds()
+						ph := timed()
+						secs := ph.total.Seconds()
 						gotFiles, gotBytes := treeSize(checkDir)
 						if gotFiles != ld.files || gotBytes != ld.bytes {
 							t.Fatalf("transferred %d files %d bytes, want %d files %d bytes", gotFiles, gotBytes, ld.files, ld.bytes)
 						}
-						t.Logf("path=%s dir=%s load=%s rtt=%dms files=%d bytes=%d secs=%.2f files/s=%.1f MiB/s=%.2f",
-							path, dirn, ld.name, rtt.Milliseconds(), gotFiles, gotBytes, secs,
+						// One greppable line per case. plan/run: job path only ("-" for ai).
+						// total: job = plan+run, ai = Decide to result (dial, SFTP setup, plan
+						// walk and run). files/s and MiB/s are computed from total, so job and
+						// ai rows compare.
+						planS, runS := "-", "-"
+						if path == "job" {
+							planS, runS = fmt.Sprintf("%.2f", ph.plan.Seconds()), fmt.Sprintf("%.2f", ph.run.Seconds())
+						}
+						t.Logf("path=%s dir=%s load=%s rtt=%dms files=%d bytes=%d plan=%s run=%s total=%.2f files/s=%.1f MiB/s=%.2f",
+							path, dirn, ld.name, rtt.Milliseconds(), gotFiles, gotBytes, planS, runS, secs,
 							float64(gotFiles)/secs, float64(gotBytes)/(1<<20)/secs)
 					})
 				}
@@ -124,31 +134,42 @@ func TestTransferSpeed(t *testing.T) {
 	}
 }
 
-// jobRun plans the job over the UI door now and returns a func that runs it
-// and reports how long files.run took to reach files.done.
-func jobRun(t *testing.T, fx filesFixture, id string, params map[string]any) func() time.Duration {
+// phases are the timings of one transfer. plan and run are set for the job path
+// only (job: files.plan sent to files.planned, then files.run sent to
+// files.done). total is plan+run for a job; for the AI path it is Decide to the
+// result, which includes dial, SFTP setup and the plan walk inside
+// Hub.Transfer, so the AI plan/run split is not measurable without product
+// changes.
+type phases struct{ plan, run, total time.Duration }
+
+// jobRun sends files.plan now and returns a func that waits for files.planned
+// (timing plan), runs the job and waits for files.done (timing run).
+func jobRun(t *testing.T, fx filesFixture, id string, params map[string]any) func() phases {
 	params["id"] = id
+	planStart := time.Now()
 	if err := fx.c.Call(context.Background(), "files.plan", params, nil); err != nil {
 		t.Fatal(err)
 	}
-	waitNoteFor(t, fx.notes, "files.planned", id, time.Hour) // planning stats every remote path: slow at high RTT
-	return func() time.Duration {
-		start := time.Now()
+	return func() phases {
+		// planning stats every remote path: slow at high RTT; a failed plan sends files.done only
+		waitNoteFor(t, fx.notes, "files.planned", id, time.Hour, true)
+		plan := time.Since(planStart)
+		runStart := time.Now()
 		if err := fx.c.Call(context.Background(), "files.run", map[string]any{"id": id, "conflict": "skip"}, nil); err != nil {
 			t.Fatal(err)
 		}
-		d := waitNoteFor(t, fx.notes, "files.done", id, time.Hour) // waitNote's 10 s is too short at 200 ms RTT
-		el := time.Since(start)
-		if d["cancelled"] != false {
+		d := waitNoteFor(t, fx.notes, "files.done", id, time.Hour, false) // waitNote's 10 s is too short at 200 ms RTT
+		run := time.Since(runStart)
+		if d["cancelled"] != false || d["errorCount"] != float64(0) {
 			t.Fatalf("done %v", d)
 		}
-		return el
+		return phases{plan, run, plan + run}
 	}
 }
 
 // aiRun starts Hub.Transfer, waits for its pending request, and returns a func
 // that approves it (the timer starts there) and waits for the result.
-func aiRun(t *testing.T, fx filesFixture, r TransferRequest) func() time.Duration {
+func aiRun(t *testing.T, fx filesFixture, r TransferRequest) func() phases {
 	type res struct {
 		r   TransferResponse
 		err error
@@ -156,7 +177,7 @@ func aiRun(t *testing.T, fx filesFixture, r TransferRequest) func() time.Duratio
 	c := make(chan res, 1)
 	go func() { r, err := fx.h.Transfer(context.Background(), r); c <- res{r, err} }()
 	waitPending(t, fx.h.Broker(), 1)
-	return func() time.Duration {
+	return func() phases {
 		start := time.Now()
 		fx.h.Broker().Decide(fx.h.Broker().Pending()[0].ID, broker.Decision{Outcome: broker.Allowed})
 		got := <-c
@@ -164,7 +185,7 @@ func aiRun(t *testing.T, fx filesFixture, r TransferRequest) func() time.Duratio
 		if got.err != nil || got.r.RefusedCount != 0 {
 			t.Fatalf("transfer %+v err %v", got.r, got.err)
 		}
-		return el
+		return phases{total: el}
 	}
 }
 
@@ -202,22 +223,9 @@ func copyTree(t *testing.T, src, dst string) {
 	}
 }
 
-func waitNoteFor(t *testing.T, notes chan note, method, id string, limit time.Duration) map[string]any {
+func must(t testing.TB, err error) {
 	t.Helper()
-	deadline := time.After(limit)
-	for {
-		select {
-		case n := <-notes:
-			if n.method != method {
-				continue
-			}
-			var p map[string]any
-			json.Unmarshal(n.params, &p)
-			if p["id"] == id {
-				return p
-			}
-		case <-deadline:
-			t.Fatalf("no %s for %s", method, id)
-		}
+	if err != nil {
+		t.Fatal(err)
 	}
 }

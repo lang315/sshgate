@@ -24,11 +24,18 @@ func latencyRelay(t testing.TB, target string, rtt time.Duration) int {
 	}
 	var mu sync.Mutex
 	var conns []net.Conn
+	closed := false
 	var wg sync.WaitGroup
-	track := func(c net.Conn) {
+	// track records c for cleanup; once cleanup began it closes c and reports false.
+	track := func(c net.Conn) bool {
 		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			c.Close()
+			return false
+		}
 		conns = append(conns, c)
-		mu.Unlock()
+		return true
 	}
 	wg.Add(1)
 	go func() {
@@ -43,8 +50,11 @@ func latencyRelay(t testing.TB, target string, rtt time.Duration) int {
 				a.Close()
 				continue
 			}
-			track(a)
-			track(b)
+			if !track(a) || !track(b) {
+				a.Close()
+				b.Close()
+				return
+			}
 			wg.Add(2)
 			go func() { defer wg.Done(); delayLine(a, b, rtt/2) }()
 			go func() { defer wg.Done(); delayLine(b, a, rtt/2) }()
@@ -53,6 +63,7 @@ func latencyRelay(t testing.TB, target string, rtt time.Duration) int {
 	t.Cleanup(func() {
 		ln.Close()
 		mu.Lock()
+		closed = true
 		for _, c := range conns {
 			c.Close()
 		}
