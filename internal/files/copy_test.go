@@ -638,3 +638,35 @@ func TestDownloadNoExecDropsExecBits(t *testing.T) {
 		}
 	}
 }
+
+// TestFatalWithManyFilesInFlight: the connection dying while many files are in
+// flight ends the run with Fatal, promptly.
+func TestFatalWithManyFilesInFlight(t *testing.T) {
+	c, s, _ := remote(t)
+	src := t.TempDir()
+	for i := 0; i < 100; i++ {
+		write(t, filepath.Join(src, "d", "f"+strings.Repeat("x", i%7)+string(rune('a'+i%26))+string(rune('a'+i/26))), strings.Repeat("z", 50000), 0o644)
+	}
+	p, err := PlanUpload(context.Background(), c, []string{filepath.Join(src, "d")}, "/home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	gate := make(chan struct{})
+	s.GateSFTP(gate)
+	done := make(chan Result, 1)
+	go func() { done <- p.Run(context.Background(), c, false, nil) }()
+	for i := 0; i < 3; i++ {
+		gate <- struct{}{}
+	}
+	go c.Close() // connection lost under every in-flight file (Close waits on the gated server)
+	close(gate)
+	select {
+	case r := <-done:
+		if r.Fatal == nil {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not end")
+	}
+}

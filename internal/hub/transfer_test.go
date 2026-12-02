@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -446,5 +448,52 @@ func TestTransferEndedDuringSFTPSetup(t *testing.T) {
 	rec := fileRecords(t, fx.store)
 	if last := rec[len(rec)-1]; last["outcome"] != "error" || last["reason"] != "server changed" {
 		t.Fatalf("audit %v", last)
+	}
+}
+
+// TestTransferDownloadManyFilesRefusesSecrets: with many files in flight,
+// the secret-bearing ones are refused with their kinds (more than the cap, in
+// the same order on every run), the rest are committed and none is executable.
+func TestTransferDownloadManyFilesRefusesSecrets(t *testing.T) {
+	fx, proj := aiFiles(t)
+	nSecret := 0
+	for d := 0; d < 6; d++ {
+		dir := filepath.Join(fx.root, "home", "app", fmt.Sprintf("d%d", d), "in")
+		os.MkdirAll(dir, 0o755)
+		for f := 0; f < 20; f++ {
+			body, name := []byte(fmt.Sprintf("package f%d\n", f)), fmt.Sprintf("f%02d.go", f)
+			if f%3 == 0 {
+				body, name = []byte("password=hunter2x\n"), fmt.Sprintf("f%02d.env", f)
+				nSecret++
+			}
+			os.WriteFile(filepath.Join(dir, name), body, 0o755)
+		}
+	}
+	var refused [2][]files.Refusal
+	for i := range refused {
+		os.Mkdir(filepath.Join(proj, fmt.Sprintf("out%d", i)), 0o755)
+		resp, err := decideTransfer(t, fx.h, TransferRequest{Client: "c", Server: "fs", Op: files.OpDownload, Root: proj, Local: []string{fmt.Sprintf("out%d", i)}, Remote: []string{"/home/app"}}, broker.Decision{Outcome: broker.Allowed})
+		if err != nil || resp.Files != 120-nSecret || resp.RefusedCount != nSecret || len(resp.Refused) != files.MaxErrors {
+			t.Fatalf("resp files=%d refused=%d/%d err %v", resp.Files, resp.RefusedCount, len(resp.Refused), err)
+		}
+		for _, r := range resp.Refused {
+			if r.Kinds["password"] != 1 {
+				t.Fatalf("refusal %+v", r)
+			}
+		}
+		refused[i] = resp.Refused
+		filepath.WalkDir(filepath.Join(proj, fmt.Sprintf("out%d", i)), func(p string, de fs.DirEntry, _ error) error {
+			if !de.IsDir() {
+				fi, _ := de.Info()
+				if fi.Mode()&0o111 != 0 || strings.HasSuffix(p, ".env") {
+					t.Errorf("%s: mode %v", p, fi.Mode())
+				}
+			}
+			return nil
+		})
+		noPartFiles(t, proj)
+	}
+	if fmt.Sprint(refused[0]) != fmt.Sprint(refused[1]) {
+		t.Fatalf("refusal lists differ:\n%v\n%v", refused[0], refused[1])
 	}
 }
