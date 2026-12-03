@@ -241,6 +241,7 @@ func PlanUpload(ctx context.Context, c *sftp.Client, sources []string, dest stri
 	}
 	p := &Plan{Op: OpUpload, dest: dest, Remote: []string{dest}, Local: sources}
 	w := &walker{ctx: ctx, p: p, seen: map[string]map[string]bool{}}
+	top := topDir(w, c, dest, len(sources))
 	for _, s := range sources {
 		if !filepath.IsAbs(s) {
 			p.Close()
@@ -277,7 +278,7 @@ func PlanUpload(ctx context.Context, c *sftp.Client, sources []string, dest stri
 			p.Errors.Add(base, bare(err))
 			continue
 		}
-		if err := w.up(c, root, inRoot, base, fi, 0, nil); err != nil {
+		if err := w.up(c, root, inRoot, base, fi, 0, top); err != nil {
 			p.Close()
 			return nil, err
 		}
@@ -305,6 +306,7 @@ func PlanUploadIn(ctx context.Context, c *sftp.Client, root *os.Root, sources []
 	}
 	p := &Plan{Op: OpUpload, dest: dest, Remote: []string{dest}, Local: sources}
 	w := &walker{ctx: ctx, p: p, seen: map[string]map[string]bool{"": {}}}
+	top := topDir(w, c, dest, len(sources))
 	for _, s := range sources {
 		base := filepath.Base(s)
 		low := strings.ToLower(base)
@@ -328,7 +330,7 @@ func PlanUploadIn(ctx context.Context, c *sftp.Client, root *os.Root, sources []
 			p.Errors.Add(s, errSelectedLink)
 			continue
 		}
-		if err := w.up(c, parent, base, base, fi, 0, nil); err != nil {
+		if err := w.up(c, parent, base, base, fi, 0, top); err != nil {
 			p.Close()
 			return nil, err
 		}
@@ -355,6 +357,15 @@ func newRemoteDir(w *walker, c *sftp.Client, dir string) *remoteDir {
 		d.lower[strings.ToLower(fi.Name())] = true
 	}
 	return d
+}
+
+// topDir reads dest once when many sources land in it; a few are cheaper to
+// ask about one by one than to list a possibly huge folder.
+func topDir(w *walker, c *sftp.Client, dest string, sources int) *remoteDir {
+	if sources <= 8 {
+		return nil
+	}
+	return newRemoteDir(w, c, dest)
 }
 
 // lstat answers what c.Lstat(full) would, from d when it can.
