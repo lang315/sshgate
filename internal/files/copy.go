@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/pkg/sftp"
@@ -92,16 +93,36 @@ type outcome struct {
 }
 
 func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, progress Progress, r *Result) {
+	fileSem := make(chan struct{}, fileWorkers)
 	created := make([]bool, len(p.items)) // folders this run created; their final mode is set last
 	dirs := map[string]*dirState{}        // by path; read only by the dispatching goroutine
 	// A no-replace server would fail every conflicting upload at commit time
 	// anyway; check once so those files are never sent just to fail.
 	noReplace := p.Op == OpUpload && overwrite && !hasPosixRename(c)
 	defer func() {
-		for i := len(p.items) - 1; i >= 0; i-- {
+		// Deepest first, so a restrictive mode on a parent never blocks its
+		// children; the folders of one depth are independent.
+		levels := map[int][]item{}
+		deepest := 0
+		for i, it := range p.items {
 			if created[i] {
-				p.setDirMode(c, p.items[i])
+				d := strings.Count(it.rel, "/")
+				levels[d] = append(levels[d], it)
+				deepest = max(deepest, d)
 			}
+		}
+		for d := deepest; d >= 0; d-- {
+			var lw sync.WaitGroup
+			for _, it := range levels[d] {
+				fileSem <- struct{}{}
+				lw.Add(1)
+				go func() {
+					defer lw.Done()
+					defer func() { <-fileSem }()
+					p.setDirMode(c, it)
+				}()
+			}
+			lw.Wait()
 		}
 	}()
 	// A fatal error cancels the siblings in flight through wctx.
@@ -110,7 +131,7 @@ func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, prog
 	var mu sync.Mutex // keeps progress totals in step with the callbacks
 	var total int64
 	out := make([]outcome, len(p.items))
-	sem := make(chan struct{}, fileWorkers)
+	sem := fileSem
 	var wg sync.WaitGroup
 	// every worker is done before the deferred folder modes run
 	defer wg.Wait()
