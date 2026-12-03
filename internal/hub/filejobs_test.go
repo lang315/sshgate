@@ -691,3 +691,29 @@ func TestJobUploadPlanAgainstExistingTree(t *testing.T) {
 	}
 	noPartFiles(t, filepath.Join(fx.root, "home"))
 }
+
+// TestJobUploadPlanManyTopLevelSources: more than a few sources are checked
+// against one listing of the destination, with the same result as one by one.
+func TestJobUploadPlanManyTopLevelSources(t *testing.T) {
+	fx := filesHub(t)
+	dir := t.TempDir()
+	var sources []string
+	for i := 0; i < 12; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("f%02d", i))
+		os.WriteFile(p, []byte("new"), 0o644)
+		sources = append(sources, p)
+	}
+	os.MkdirAll(filepath.Join(fx.root, "home", "f03"), 0o755) // a folder where the upload has a file
+	os.WriteFile(filepath.Join(fx.root, "home", "f05"), []byte("old"), 0o644)
+
+	p := plan(t, fx, map[string]any{"id": "t1", "server": "fs", "op": "upload", "sources": sources, "dest": "/home"})
+	if p["files"] != float64(11) || p["errorCount"] != float64(1) || p["conflicts"].(map[string]any)["count"] != float64(1) {
+		t.Fatalf("planned %v", p)
+	}
+	if !strings.HasPrefix(p["errors"].([]any)[0].(string), "f03: ") {
+		t.Fatalf("errors %v", p["errors"])
+	}
+	if d := run(t, fx, "t1", "skip"); d["copied"] != float64(10) || d["skipped"] != float64(1) {
+		t.Fatalf("done %v", d)
+	}
+}
