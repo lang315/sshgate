@@ -380,10 +380,21 @@ func (d *remoteDir) lstat(c *sftp.Client, full string) (fs.FileInfo, error) {
 	if fi, ok := d.names[name]; ok {
 		return fi, nil
 	}
-	if d.lower[strings.ToLower(name)] {
+	// A server may match names a byte compare misses: case-insensitively, or,
+	// for non-ASCII, after Unicode normalization or a fold ToLower lacks.
+	if d.lower[strings.ToLower(name)] || !isASCII(name) {
 		return c.Lstat(full)
 	}
 	return nil, fs.ErrNotExist
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func (w *walker) up(c *sftp.Client, root *os.Root, inRoot, rel string, fi fs.FileInfo, depth int, rd *remoteDir) error {
