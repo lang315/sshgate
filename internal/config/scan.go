@@ -88,7 +88,7 @@ func scanSecrets(r *Redactor, rd io.Reader, window, overlap int) (map[string]int
 		<-done // nothing reads rd after we return
 	}()
 	for ch := range out {
-		if res := <-ch; res.c != nil || res.end {
+		if res := <-ch; len(res.c) > 0 || res.end { // as before: an empty map is no hit, so the scan goes on
 			return res.c, res.err
 		}
 	}
