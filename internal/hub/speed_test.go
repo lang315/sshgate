@@ -54,6 +54,17 @@ func TestTransferSpeed(t *testing.T) {
 			must(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d", j)), b, 0o644))
 		}
 	}
+	// root/flat: 100 x 4 KiB top-level files, uploaded as 100 separate sources
+	// into an existing folder (each gets its own staging folder).
+	must(t, os.MkdirAll(filepath.Join(srcRoot, "flat"), 0o755))
+	var flatNames []string
+	for i := 0; i < 100; i++ {
+		b := make([]byte, 4<<10)
+		_, err := rand.Read(b)
+		must(t, err)
+		flatNames = append(flatNames, fmt.Sprintf("f%d", i))
+		must(t, os.WriteFile(filepath.Join(srcRoot, "flat", flatNames[i]), b, 0o644))
+	}
 	must(t, os.MkdirAll(filepath.Join(srcRoot, "large"), 0o755))
 	big := make([]byte, 64<<20)
 	_, err := rand.Read(big)
@@ -64,12 +75,15 @@ func TestTransferSpeed(t *testing.T) {
 		name  string
 		files int
 		bytes int64
-	}{{"small", 100, 100 * 4 << 10}, {"large", 1, 64 << 20}}
+	}{{"small", 100, 100 * 4 << 10}, {"flat", 100, 100 * 4 << 10}, {"large", 1, 64 << 20}}
 
 	n := 0
 	for _, path := range []string{"job", "ai"} {
 		for _, dirn := range []string{"upload", "download"} {
 			for _, ld := range loads {
+				if ld.name == "flat" && dirn == "download" {
+					continue
+				}
 				for _, rtt := range rtts {
 					n++
 					name := fmt.Sprintf("%s/%s/%s/%dms", path, dirn, ld.name, rtt.Milliseconds())
@@ -100,13 +114,26 @@ func TestTransferSpeed(t *testing.T) {
 							must(t, os.MkdirAll(localDest, 0o755))
 							checkDir = localDest
 						}
+						var flatSrc, flatLocal []string
+						for _, f := range flatNames {
+							flatSrc = append(flatSrc, filepath.Join(srcRoot, "flat", f))
+							flatLocal = append(flatLocal, "flat/"+f)
+						}
 						switch path + "/" + dirn {
 						case "job/upload":
-							timed = jobRun(t, fx, id, map[string]any{"server": "fs", "op": "upload", "sources": []string{filepath.Join(srcRoot, ld.name)}, "dest": "/home/dst"})
+							srcs := []string{filepath.Join(srcRoot, ld.name)}
+							if ld.name == "flat" {
+								srcs = flatSrc
+							}
+							timed = jobRun(t, fx, id, map[string]any{"server": "fs", "op": "upload", "sources": srcs, "dest": "/home/dst"})
 						case "job/download":
 							timed = jobRun(t, fx, id, map[string]any{"server": "fs", "op": "download", "sources": []string{remoteSrc}, "dest": localDest})
 						case "ai/upload":
-							timed = aiRun(t, fx, TransferRequest{Client: "bench", Server: "fs", Op: files.OpUpload, Root: srcRoot, Local: []string{ld.name}, Remote: []string{"/home/dst"}, TimeoutSec: 3600})
+							locals := []string{ld.name}
+							if ld.name == "flat" {
+								locals = flatLocal
+							}
+							timed = aiRun(t, fx, TransferRequest{Client: "bench", Server: "fs", Op: files.OpUpload, Root: srcRoot, Local: locals, Remote: []string{"/home/dst"}, TimeoutSec: 3600})
 						case "ai/download":
 							timed = aiRun(t, fx, TransferRequest{Client: "bench", Server: "fs", Op: files.OpDownload, Root: proj, Local: []string{"out"}, Remote: []string{remoteSrc}, TimeoutSec: 3600})
 						}
