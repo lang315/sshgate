@@ -28,7 +28,11 @@ type Server struct {
 	Release            chan struct{} // close to let blocked execs finish
 	HostKeyFingerprint string
 	done               chan struct{}
+	t                  testing.TB     // set by Start; nil from Listen
+	stop               func()         // closes the server (once)
+	sftpServes         sync.WaitGroup // running sftp subsystems
 	mu                 sync.Mutex
+	stopped            bool // set under mu by stop; no sftp subsystem starts after it
 	cfg                *ssh.ServerConfig
 	hostKey            ssh.PublicKey
 	sftpRoot           string         // "" refuses the sftp subsystem
@@ -54,7 +58,16 @@ func Listen() (*Server, func(), error) {
 		return nil, nil, err
 	}
 	var once sync.Once
-	stop := func() { once.Do(func() { close(s.done); ln.Close() }) }
+	stop := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.stopped = true
+			s.mu.Unlock()
+			close(s.done)
+			ln.Close()
+		})
+	}
+	s.stop = stop
 	go func() {
 		for {
 			nc, err := ln.Accept()
@@ -77,6 +90,7 @@ func Start(t testing.TB) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(stop)
+	s.t = t
 	return s
 }
 
@@ -139,7 +153,14 @@ func (s *Server) ServeSFTP(root string) {
 	os.MkdirAll(filepath.Join(root, "home"), 0o755)
 	s.mu.Lock()
 	s.sftpRoot = root
+	t := s.t
 	s.mu.Unlock()
+	if t != nil {
+		// Registered after the caller made root, so it runs before root is
+		// removed: stop the server and let every SFTP request still being
+		// served finish, so none writes into a folder being deleted.
+		t.Cleanup(func() { s.stop(); s.sftpServes.Wait() })
+	}
 }
 
 // GateSFTP makes each SFTP ReadAt/WriteAt wait for one value from gate (nil: no gate).
@@ -235,7 +256,17 @@ func (s *Server) session(ch ssh.Channel, reqs <-chan *ssh.Request) {
 			if stall {
 				continue // accepted, but never read from or written to
 			}
-			go s.serveSFTP(ch, root)
+			s.mu.Lock()
+			if s.stopped {
+				s.mu.Unlock()
+				continue
+			}
+			s.sftpServes.Add(1)
+			s.mu.Unlock()
+			go func() {
+				defer s.sftpServes.Done()
+				s.serveSFTP(ch, root)
+			}()
 		default:
 			req.Reply(false, nil)
 		}
