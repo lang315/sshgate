@@ -525,6 +525,13 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 	// user from swapping a link in there first.
 	if splitting && !exposed {
 		sent, err = p.putRanges(ctx, dst, part, src, st.Size(), prog)
+		// The ranges stop at the size seen at the start; a source that has
+		// grown since would be committed without its tail.
+		if err == nil {
+			if now, serr := src.Stat(); serr != nil || now.Size() != st.Size() {
+				err = errSourceChanged
+			}
+		}
 	} else {
 		r := &ctxReader{ctx: ctx, r: src, prog: prog}
 		_, err = dst.ReadFromWithConcurrency(r, 64)

@@ -377,3 +377,33 @@ func TestSplitNotWhenThePartFileIsExposed(t *testing.T) {
 		t.Fatalf("asked for %d extra channels with the part file exposed", n)
 	}
 }
+
+// A source that grows while it is sent must not be committed cut short.
+func TestSplitSourceGrowingFailsTheFile(t *testing.T) {
+	defer SetSplitMinForTest(1 << 20)()
+	g := newSplitRig(t)
+	src, _ := bigSource(t, 2<<20)
+	p := splitPlan(t, g, src, true)
+	gate := make(chan struct{})
+	g.srv.GateSFTP(gate)
+	done := make(chan Result, 1)
+	go func() { done <- p.Run(context.Background(), g.c, false, nil) }()
+	for range 3 {
+		gate <- struct{}{}
+	}
+	f, err := os.OpenFile(src, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("appended after the plan")
+	f.Close()
+	close(gate)
+	r := <-done
+	if r.Copied != 0 || r.Errors.Count != 1 {
+		t.Fatalf("a grown source was committed or not reported: %+v", r)
+	}
+	home := filepath.Join(g.root, "home")
+	if ents, _ := os.ReadDir(home); len(ents) != 0 {
+		t.Fatalf("left in home: %v", ents)
+	}
+}
