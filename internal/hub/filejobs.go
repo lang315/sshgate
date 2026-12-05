@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/lang315/sshgate/internal/broker"
 	"github.com/lang315/sshgate/internal/files"
@@ -74,8 +76,8 @@ type fileJob struct {
 	h          *Hub
 	door       *fileDoor
 	c          *sftp.Client
-	newSFTP    func() (*sftp.Client, error) // another channel of the same connection
-	extra      chanSet                      // the extra channels of a split file
+	conn       *ssh.Client // the connection c is on; extra channels open on it, never on a redial
+	extra      sftpSet     // the extra channels of a split file
 	ctx        context.Context
 	cancel     context.CancelFunc
 
@@ -215,7 +217,7 @@ func (j *fileJob) run(conflict string) error {
 	p := j.plan
 	j.mu.Unlock()
 	if j.op == files.OpUpload {
-		p.Channels = func(ctx context.Context) (*sftp.Client, error) { return j.extra.open(ctx, j.newSFTP) }
+		p.Channels = func(ctx context.Context) (*sftp.Client, error) { return j.extra.open(ctx, j.conn) }
 	}
 	j.h.auditFile(broker.FileRecord{Phase: "start", Action: string(j.op), Server: j.server, Host: j.dc.Host, Port: j.dc.Port,
 		Remote: p.Remote, Local: p.Local, Conflict: conflict, Files: p.Files, Bytes: p.Bytes})
@@ -280,62 +282,101 @@ func (j *fileJob) finish(r files.Result, planErr error) {
 	})
 }
 
-// chanSet is the extra SFTP channels a job opened for a split file, so that
-// the job's end can close every one, as it closes j.c. The run closes each
-// itself when its file ends; closeAll closes what is left and refuses any
-// later open.
-type chanSet struct {
+// sftpSet is the extra SFTP channels a job opened for a split file, so that
+// the job's end can close every one, as it closes j.c. A channel is
+// registered as soon as its session is open, before the subsystem request
+// that can hang on a stalled server, so closeAll ends a stalled setup too.
+// The run closes each finished channel itself when its file ends; closeAll
+// closes what is left and refuses any later open.
+type sftpSet struct {
 	mu     sync.Mutex
 	closed bool
-	all    map[*sftp.Client]struct{}
+	all    map[io.Closer]struct{}
 }
 
-// errChannelsClosed: the job ended while a channel was being opened.
-var errChannelsClosed = errors.New("the transfer ended")
+// errSetClosed: the job ended while a channel was being opened.
+var errSetClosed = errors.New("the transfer ended")
 
-// open opens a channel with newSFTP, which can block on a stalled server
-// (its own 30 s watchdog aside). It returns when ctx is done, whatever
-// newSFTP is doing; a channel that arrives after that is closed at once, and
-// so is one that arrives after closeAll.
-func (s *chanSet) open(ctx context.Context, newSFTP func() (*sftp.Client, error)) (*sftp.Client, error) {
+func (s *sftpSet) add(c io.Closer) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.all == nil {
+		s.all = map[io.Closer]struct{}{}
+	}
+	s.all[c] = struct{}{}
+	return true
+}
+
+func (s *sftpSet) del(c io.Closer) { s.mu.Lock(); delete(s.all, c); s.mu.Unlock() }
+
+// open opens one more channel on conn, the connection the job's own channel
+// is on: a connection that is gone fails the open, it is never redialled.
+// It returns as soon as ctx is done, whatever the server is doing, closing
+// the half-open channel; a client that finishes just then is closed too.
+func (s *sftpSet) open(ctx context.Context, conn *ssh.Client) (*sftp.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var pd struct {
+		mu   sync.Mutex
+		c    io.Closer
+		dead bool
+	}
 	type res struct {
 		c   *sftp.Client
 		err error
 	}
 	ch := make(chan res, 1)
-	go func() { c, err := newSFTP(); ch <- res{c, err} }()
+	go func() {
+		c, err := sshx.OpenSFTP(conn, func(cl io.Closer) bool {
+			pd.mu.Lock()
+			defer pd.mu.Unlock()
+			if pd.dead || !s.add(cl) {
+				return false
+			}
+			pd.c = cl
+			return true
+		})
+		pd.mu.Lock()
+		dead, cl := pd.dead, pd.c
+		pd.mu.Unlock()
+		if c != nil && dead {
+			c.Close()
+		}
+		if cl != nil && (err != nil || dead) {
+			s.del(cl)
+		}
+		ch <- res{c, err}
+	}()
 	select {
 	case r := <-ch:
 		if r.err != nil {
 			return nil, r.err
 		}
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
-			r.c.Close()
-			return nil, errChannelsClosed
-		}
-		if s.all == nil {
-			s.all = map[*sftp.Client]struct{}{}
-		}
-		s.all[r.c] = struct{}{}
-		s.mu.Unlock()
-		go func() { r.c.Wait(); s.mu.Lock(); delete(s.all, r.c); s.mu.Unlock() }()
+		pd.mu.Lock()
+		cl := pd.c
+		pd.mu.Unlock()
+		go func() { r.c.Wait(); s.del(cl) }()
 		return r.c, nil
 	case <-ctx.Done():
-		go func() {
-			if r := <-ch; r.c != nil {
-				r.c.Close()
-			}
-		}()
+		pd.mu.Lock()
+		pd.dead = true
+		cl := pd.c
+		pd.mu.Unlock()
+		if cl != nil {
+			cl.Close() // ends a setup stalled in its subsystem handshake
+		}
 		return nil, ctx.Err()
 	}
 }
 
-func (s *chanSet) closeAll() {
+func (s *sftpSet) closeAll() {
 	s.mu.Lock()
 	s.closed = true
-	cs := make([]*sftp.Client, 0, len(s.all))
+	cs := make([]io.Closer, 0, len(s.all))
 	for c := range s.all {
 		cs = append(cs, c)
 	}
@@ -391,7 +432,7 @@ func registerJobMethods(s *rpc.Server, h *Hub) (closeAll func()) {
 		// a server change arriving during setup must still end this job, not
 		// just ones that reached "planned" or "running".
 		h.files.add(j)
-		c, err := mgr.NewSFTP()
+		c, conn, err := mgr.NewSFTPOn()
 		if err != nil {
 			cancel()
 			d.mu.Lock()
@@ -402,7 +443,7 @@ func registerJobMethods(s *rpc.Server, h *Hub) (closeAll func()) {
 			return nil, err
 		}
 		j.mu.Lock()
-		j.c, j.newSFTP = c, mgr.NewSFTP
+		j.c, j.conn = c, conn
 		j.mu.Unlock()
 		go j.planWalk(p.Sources, p.Dest)
 		return map[string]any{}, nil

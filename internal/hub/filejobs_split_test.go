@@ -4,13 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
-
-	"github.com/pkg/sftp"
 
 	"github.com/lang315/sshgate/internal/config"
 	"github.com/lang315/sshgate/internal/files"
@@ -30,9 +29,9 @@ func splitSource(t *testing.T, size int) (string, []byte) {
 }
 
 // jobExtras waits until job id holds at least n extra channels and returns them.
-func jobExtras(t *testing.T, fx filesFixture, id string, n int) []*sftp.Client {
+func jobExtras(t *testing.T, fx filesFixture, id string, n int) []io.Closer {
 	t.Helper()
-	var got []*sftp.Client
+	var got []io.Closer
 	if !waitFor(t, "extra channels of "+id, func() bool {
 		fx.h.files.mu.Lock()
 		defer fx.h.files.mu.Unlock()
@@ -161,7 +160,6 @@ func TestJobSplitCancelWhileAnExtraOpenIsStalled(t *testing.T) {
 	fx.srv.StallSFTPAfter(0)
 	gate := make(chan struct{})
 	fx.srv.GateSFTP(gate)
-	t.Cleanup(func() { close(gate) })
 	if err := fx.c.Call(context.Background(), "files.run", map[string]any{"id": "s5", "conflict": "skip"}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +174,14 @@ func TestJobSplitCancelWhileAnExtraOpenIsStalled(t *testing.T) {
 	}
 	if el := time.Since(start); el > cancelGrace+2*time.Second {
 		t.Fatalf("files.done after %v", el)
+	}
+	close(gate) // frees the served channel's blocked write; the stalled ones never read it
+	// every stalled session is closed by the grace, not left to the 30 s setup watchdog
+	for fx.srv.SFTPLive() != 0 {
+		if time.Since(start) > cancelGrace+2*time.Second {
+			t.Fatalf("%d sftp sessions still live %v after the cancel", fx.srv.SFTPLive(), time.Since(start))
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if ents, _ := os.ReadDir(filepath.Join(fx.root, "home")); len(ents) != 0 {
 		t.Logf("left in home (the stalled server could not be asked to remove them): %v", ents)
@@ -208,13 +214,8 @@ func TestJobSplitEndedByServerSaveClosesEveryChannel(t *testing.T) {
 	if d["cancelled"] != true || d["reason"] != "server changed" {
 		t.Fatalf("done %v", d)
 	}
-	for i, c := range extras {
-		closed := make(chan struct{})
-		go func() { c.Wait(); close(closed) }()
-		select {
-		case <-closed:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("extra channel %d still open", i)
-		}
+	_ = extras
+	if !waitFor(t, "every sftp session, the extras included, to be closed", func() bool { return fx.srv.SFTPLive() == 0 }) {
+		t.Fatalf("%d sftp sessions still live", fx.srv.SFTPLive())
 	}
 }
