@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
+	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -35,6 +38,41 @@ func SetSplitMinForTest(n int64) (restore func()) { return SetSplitForTest(n, in
 func SetSplitForTest(minSize int64, workers int) (restore func()) {
 	oldMin, oldN := splitMinSize.Swap(minSize), splitCount.Swap(int64(workers))
 	return func() { splitMinSize.Store(oldMin); splitCount.Store(oldN) }
+}
+
+// safeRealDir returns the real path of dir when no other user can redirect a
+// path below it. Range workers reopen the part file by path, because SFTP
+// handles do not cross channels, so whoever can rename a folder above it could
+// swap in a folder of their own whose part file is a symlink. Every folder
+// from "/" down must be a real folder (Lstat), owned by uid (the owner of the
+// part file just made) or root, and either closed to group and other writes
+// or sticky. Any doubt, any error: false, and the file goes on one handle.
+func safeRealDir(c *sftp.Client, dir string, uid uint32) (string, bool) {
+	real, err := c.RealPath(dir)
+	if err != nil || !path.IsAbs(real) {
+		return "", false
+	}
+	cur := "/"
+	for _, el := range append([]string{""}, strings.Split(strings.Trim(real, "/"), "/")...) {
+		if el != "" {
+			cur = path.Join(cur, el)
+		}
+		fi, err := c.Lstat(cur)
+		if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
+			return "", false
+		}
+		st, ok := fi.Sys().(*sftp.FileStat)
+		if !ok || (st.UID != uid && st.UID != 0) {
+			return "", false
+		}
+		if fi.Mode().Perm()&0o022 != 0 && fi.Mode()&fs.ModeSticky == 0 {
+			return "", false
+		}
+		if el == "" && real == "/" {
+			break
+		}
+	}
+	return real, true
 }
 
 var errSourceChanged = errors.New("the source changed while it was being sent")

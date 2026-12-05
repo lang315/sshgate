@@ -521,10 +521,19 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 		}
 	}
 	var sent int64
-	// Range workers reopen part by path; only a 0700 folder keeps another
-	// user from swapping a link in there first.
+	// Range workers reopen the part file by its real path; see safeRealDir.
+	splitPart := ""
 	if splitting && !exposed {
-		sent, err = p.putRanges(ctx, dst, part, src, st.Size(), prog)
+		if fi, serr := dst.Stat(); serr == nil {
+			if fst, ok := fi.Sys().(*sftp.FileStat); ok {
+				if real, ok := safeRealDir(c, path.Dir(part), fst.UID); ok {
+					splitPart = path.Join(real, path.Base(part))
+				}
+			}
+		}
+	}
+	if splitPart != "" {
+		sent, err = p.putRanges(ctx, dst, splitPart, src, st.Size(), prog)
 		// The ranges stop at the size seen at the start; a source that has
 		// grown since would be committed without its tail.
 		if err == nil {
