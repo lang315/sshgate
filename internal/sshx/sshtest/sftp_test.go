@@ -152,3 +152,42 @@ func TestSFTPRefusedWithoutRoot(t *testing.T) {
 		t.Fatal("sftp subsystem accepted with no root")
 	}
 }
+
+func TestRefuseAndStallSFTPAfter(t *testing.T) {
+	s, _ := rootedServer(t)
+	cc := &ssh.ClientConfig{User: "u", Auth: []ssh.AuthMethod{ssh.Password("x")}, HostKeyCallback: ssh.InsecureIgnoreHostKey()}
+	conn, err := ssh.Dial("tcp", s.Addr(), cc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	open := func() error {
+		c, err := sftp.NewClient(conn)
+		if err == nil {
+			c.Close()
+		}
+		return err
+	}
+	if err := open(); err != nil {
+		t.Fatal(err)
+	}
+	s.RefuseSFTPAfter(1) // one more session works, then refusals
+	if err := open(); err != nil {
+		t.Fatalf("session within the allowance: %v", err)
+	}
+	if err := open(); err == nil {
+		t.Fatal("session past the allowance was served")
+	}
+	if got := s.SFTPOpens(); got != 3 {
+		t.Fatalf("SFTPOpens = %d, want 3", got)
+	}
+	s.RefuseSFTPAfter(1 << 20)
+	s.StallSFTPAfter(0)
+	done := make(chan error, 1)
+	go func() { done <- open() }()
+	select {
+	case err := <-done:
+		t.Fatalf("a stalled session answered: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
