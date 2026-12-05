@@ -53,7 +53,7 @@ type Plan struct {
 	// NoExec, when set on a download, writes files without execute bits
 	// (AI downloads, spec 2026-11-02); folders are unchanged.
 	NoExec bool
-	// Channels, when set on an upload, opens one more SFTP channel of the
+	// Channels, when set on an upload or a download without Check, opens one more SFTP channel of the
 	// transfer's connection, for the byte ranges of a file of splitMin bytes
 	// or more. The caller owns every channel's lifetime and tracks it before
 	// it can block; Channels must return once ctx is done, closing a channel
