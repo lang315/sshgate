@@ -123,7 +123,7 @@ func TestScanSecretsMatchesOracle(t *testing.T) {
 }
 
 // Every rune whose (?i) fold reaches an ASCII letter of the key words is
-// handled by mayHaveText's blanket check (U+017F and U+212A only).
+// handled by scanText's whole-window fallback (U+017F and U+212A only).
 func TestScanFoldAnchors(t *testing.T) {
 	letters := map[rune]bool{}
 	for _, k := range kwAnchors {

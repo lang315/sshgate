@@ -147,7 +147,8 @@ func scanText(s string) map[string]int {
 	return c
 }
 
-// kwAnchors are the lower-case words of kvHead (and "cookie" for headerRe).
+// kwAnchors are the lower-case words of kvHead, and "cookie" (headerRe), which
+// TestScanFoldAnchors needs; candidateLines finds header names by hdrAnchors.
 var kwAnchors = []string{"pass", "pwd", "secret", "token", "key", "auth", "credential", "cookie"}
 
 // hdrAnchors: headerRe's names each hold one, case-insensitively.
@@ -172,8 +173,8 @@ func candidateLines(s string) string {
 		low[i] = c
 	}
 	l := string(low)
-	var starts []int
-	flag := func(p int) { starts = append(starts, strings.LastIndexByte(s[:p], '\n')+1) }
+	var hits []int // positions on candidate lines; lines are found in one pass below
+	flag := func(p int) { hits = append(hits, p) }
 	for _, h := range hdrAnchors {
 		for off := 0; ; {
 			j := strings.Index(l[off:], h)
@@ -244,20 +245,28 @@ func candidateLines(s string) string {
 			flag(a)
 		}
 	}
-	if len(starts) == 0 {
+	if len(hits) == 0 {
 		return ""
 	}
-	slices.Sort(starts)
+	slices.Sort(hits)
+	// One forward walk: a search back to the line start per hit would be
+	// quadratic on a long line full of anchors.
 	var sb strings.Builder
-	for i, st := range starts {
-		if i > 0 && st == starts[i-1] {
-			continue
+	pos, start, end := 0, 0, -1
+	for _, p := range hits {
+		if p < end {
+			continue // this line is already written
 		}
-		e := strings.IndexByte(s[st:], '\n')
-		if e < 0 {
-			e = len(s) - st
+		for ; pos < p; pos++ {
+			if s[pos] == '\n' {
+				start = pos + 1
+			}
 		}
-		sb.WriteString(s[st : st+e])
+		end = len(s)
+		if e := strings.IndexByte(s[p:], '\n'); e >= 0 {
+			end = p + e
+		}
+		sb.WriteString(s[start:end])
 		sb.WriteByte('\n')
 	}
 	return sb.String()
