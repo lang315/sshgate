@@ -8,6 +8,7 @@ import (
 	"regexp/syntax"
 	"strings"
 	"testing"
+	"time"
 )
 
 // scanText marks only when candidateLines does, and narrows by line, so the
@@ -140,5 +141,33 @@ func TestScanTextEdges(t *testing.T) {
 	for _, in := range cases {
 		checkSame(t, NewRedactor(), in, smallWin, smallOver, false)
 		checkSame(t, NewRedactor(vaultSec), in, smallWin, smallOver, true)
+	}
+}
+
+// candidateLines stays linear on one long line full of anchors: a hostile file
+// must not make the narrowing slower than the full pass it replaces.
+func TestCandidateLinesLongLine(t *testing.T) {
+	for _, piece := range []string{"cookie ", "password=null "} {
+		in := strings.Repeat(piece, (512<<10)/len(piece))
+		start := time.Now()
+		if candidateLines(in) == "" {
+			t.Fatalf("%q: no candidate line", piece)
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("%q: candidateLines took %v on one 512 KiB line", piece, d)
+		}
+	}
+}
+
+// candidateLines copies kvHead's key characters and separator start by hand
+// (clsKeyChar, the separator check); a change to either must be made there too.
+func TestCandidateLinesTrackKvHead(t *testing.T) {
+	for _, want := range []string{
+		`(-{0,2}[a-z0-9_.-]*?(?:pass|pwd|secret|token|key|auth|credential)[a-z0-9_.-]*)`,
+		`(\\?["']?)([ \t]*(?::=|==|=>|=|:)[ \t]*|[ \t]+)`,
+	} {
+		if !strings.Contains(kvHead, want) {
+			t.Errorf("kvHead no longer holds %s: update candidateLines to match, then this test", want)
+		}
 	}
 }
