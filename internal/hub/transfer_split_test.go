@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -286,5 +287,54 @@ func TestTransferSplitTimeoutAndCancelCloseEveryChannel(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The real AI path: an upload on the MCP door, then a cancel notification for its
+// requestId, ends the transfer and closes every split channel.
+func TestMCPDoorCancelEndsSplitUpload(t *testing.T) {
+	defer files.SetSplitMinForTest(1 << 20)()
+	for _, stall := range []bool{false, true} {
+		name := "open"
+		if stall {
+			name = "stalledOpen"
+		}
+		t.Run(name, func(t *testing.T) {
+			fx, proj, _, _ := aiSplitFixture(t, 3<<20, "auto")
+			if stall {
+				fx.srv.StallSFTPAfter(1)
+			}
+			release := gated(fx, t)
+			base := fx.srv.SFTPOpens()
+			c := startDoor(t, fx.h)
+			errc := make(chan error, 1)
+			go func() {
+				errc <- c.Call(context.Background(), "upload", map[string]any{"requestId": "u1", "client": "c", "server": "fs",
+					"root": proj, "local": []string{"big.bin"}, "remote": []string{"/home"}}, nil)
+			}()
+			if !waitAllOpen(t, fx, base) {
+				release()
+				c.Call(context.Background(), "cancel", map[string]any{"requestId": "u1"}, nil)
+				<-errc
+				return
+			}
+			start := time.Now()
+			if err := c.Call(context.Background(), "cancel", map[string]any{"requestId": "u1"}, nil); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-errc:
+				if err == nil || !strings.Contains(err.Error(), ErrCancelledRunning.Error()) {
+					t.Fatalf("err = %v, want %q", err, ErrCancelledRunning)
+				}
+			case <-time.After(cancelGrace + 5*time.Second):
+				t.Fatal("upload not stopped by cancel")
+			}
+			release()
+			waitNoLive(t, fx, start, cancelGrace+2*time.Second)
+			if recs := fileRecords(t, fx.store); len(recs) != 1 {
+				t.Fatalf("%d audit records, want 1: %v", len(recs), recs)
+			}
+		})
 	}
 }
