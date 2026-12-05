@@ -53,6 +53,13 @@ type Plan struct {
 	// NoExec, when set on a download, writes files without execute bits
 	// (AI downloads, spec 2026-11-02); folders are unchanged.
 	NoExec bool
+	// Channels, when set on an upload, opens one more SFTP channel of the
+	// transfer's connection, for the byte ranges of a file of splitMin bytes
+	// or more. The caller owns every channel's lifetime and tracks it before
+	// it can block; Channels must return once ctx is done, closing a channel
+	// that arrives late. Run closes each channel it got when the file ends.
+	// Nil: one channel, as always.
+	Channels func(ctx context.Context) (*sftp.Client, error)
 
 	items []item
 	dest  string     // upload: the remote folder

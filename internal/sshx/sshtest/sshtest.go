@@ -39,6 +39,11 @@ type Server struct {
 	sftpGate           chan struct{}  // nil: ungated; else each SFTP ReadAt/WriteAt takes one value
 	sftpHostile        []string       // names listed in /hostile (see sftp.go)
 	sftpStall          bool           // accept the subsystem request but never serve it
+	sftpOpens          int            // sftp subsystem requests so far
+	sftpLive           int            // accepted sftp channels (served or stalled) not yet closed
+	conns              int            // SSH connections that finished the handshake
+	sftpRefuseFrom     int            // 0: off; else requests numbered above sftpRefuseFrom-1 are refused
+	sftpStallFrom      int            // 0: off; else requests numbered above sftpStallFrom-1 are stalled
 	sftpDeny           []string       // FileCmd methods refused with permission denied (see DenySFTP)
 	sftpOnOpen         func(p string) // called with the root-relative path of each file opened for writing
 	mkdirGate          chan struct{}  // nil: ungated; else each Mkdir reply waits for one value (see GateMkdir)
@@ -187,12 +192,44 @@ func (s *Server) HostileSFTP(names ...string) { s.mu.Lock(); s.sftpHostile = nam
 // channel, so the client's setup handshake hangs. For testing setup timeouts.
 func (s *Server) StallSFTP() { s.mu.Lock(); s.sftpStall = true; s.mu.Unlock() }
 
+// RefuseSFTPAfter makes the sftp subsystem refuse every request after the
+// first k from now (RefuseSFTPAfter(0) refuses all later ones), like a server
+// at its session limit. It does not touch sessions already open.
+func (s *Server) RefuseSFTPAfter(k int) {
+	s.mu.Lock()
+	s.sftpRefuseFrom = s.sftpOpens + k + 1
+	s.mu.Unlock()
+}
+
+// StallSFTPAfter is StallSFTP for the sftp subsystem requests after the
+// first k from now.
+func (s *Server) StallSFTPAfter(k int) {
+	s.mu.Lock()
+	s.sftpStallFrom = s.sftpOpens + k + 1
+	s.mu.Unlock()
+}
+
+// SFTPOpens is how many sftp subsystem requests the server has seen.
+func (s *Server) SFTPOpens() int { s.mu.Lock(); defer s.mu.Unlock(); return s.sftpOpens }
+
+// SFTPLive is how many accepted sftp channels, served or stalled, are not
+// closed yet.
+func (s *Server) SFTPLive() int { s.mu.Lock(); defer s.mu.Unlock(); return s.sftpLive }
+
+// Conns is how many SSH connections have completed the handshake.
+func (s *Server) Conns() int { s.mu.Lock(); defer s.mu.Unlock(); return s.conns }
+
+func (s *Server) sftpLiveAdd(n int) { s.mu.Lock(); s.sftpLive += n; s.mu.Unlock() }
+
 func (s *Server) serveConn(nc net.Conn, cfg *ssh.ServerConfig) {
 	conn, chans, reqs, err := ssh.NewServerConn(nc, cfg)
 	if err != nil {
 		nc.Close()
 		return
 	}
+	s.mu.Lock()
+	s.conns++
+	s.mu.Unlock()
 	go func() { <-s.done; conn.Close() }()
 	go s.globalRequests(conn, reqs)
 	for nch := range chans {
@@ -253,24 +290,35 @@ func (s *Server) session(ch ssh.Channel, reqs <-chan *ssh.Request) {
 			s.mu.Lock()
 			root := s.sftpRoot
 			stall := s.sftpStall
+			refuse := false
+			if p.Name == "sftp" && root != "" {
+				s.sftpOpens++
+				refuse = s.sftpRefuseFrom > 0 && s.sftpOpens >= s.sftpRefuseFrom
+				stall = stall || s.sftpStallFrom > 0 && s.sftpOpens >= s.sftpStallFrom
+			}
 			s.mu.Unlock()
-			if p.Name != "sftp" || root == "" {
+			if p.Name != "sftp" || root == "" || refuse {
 				req.Reply(false, nil)
 				continue
 			}
 			req.Reply(true, nil)
+			s.sftpLiveAdd(1)
 			if stall {
-				continue // accepted, but never read from or written to
+				// accepted, never answered; counted until the client closes it
+				go func() { io.Copy(io.Discard, ch); s.sftpLiveAdd(-1) }()
+				continue
 			}
 			s.mu.Lock()
 			if s.stopped {
 				s.mu.Unlock()
+				s.sftpLiveAdd(-1)
 				continue
 			}
 			s.sftpServes.Add(1)
 			s.mu.Unlock()
 			go func() {
 				defer s.sftpServes.Done()
+				defer s.sftpLiveAdd(-1)
 				s.serveSFTP(ch, root)
 			}()
 		default:
