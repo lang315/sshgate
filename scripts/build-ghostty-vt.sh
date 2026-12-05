@@ -24,7 +24,7 @@ esac
 zig="$work/zig-$zplat-$ZIG_VERSION/zig"
 if [ ! -x "$zig" ]; then
   tarball="zig-$zplat-$ZIG_VERSION.tar.xz"
-  curl -fsSL -o "$work/$tarball" "https://ziglang.org/download/$ZIG_VERSION/$tarball"
+  curl -fsSL --connect-timeout 30 --max-time 600 --retry 3 -o "$work/$tarball" "https://ziglang.org/download/$ZIG_VERSION/$tarball"
   echo "$zsum  $work/$tarball" | shasum -a 256 -c -
   tar -xJf "$work/$tarball" -C "$work"
 fi
