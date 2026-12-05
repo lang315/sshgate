@@ -28,7 +28,11 @@ type Server struct {
 	Release            chan struct{} // close to let blocked execs finish
 	HostKeyFingerprint string
 	done               chan struct{}
+	t                  testing.TB     // set by Start; nil from Listen
+	stop               func()         // closes the server (once)
+	sftpServes         sync.WaitGroup // running sftp subsystems
 	mu                 sync.Mutex
+	stopped            bool // set under mu by stop; no sftp subsystem starts after it
 	cfg                *ssh.ServerConfig
 	hostKey            ssh.PublicKey
 	sftpRoot           string         // "" refuses the sftp subsystem
@@ -37,6 +41,7 @@ type Server struct {
 	sftpStall          bool           // accept the subsystem request but never serve it
 	sftpDeny           []string       // FileCmd methods refused with permission denied (see DenySFTP)
 	sftpOnOpen         func(p string) // called with the root-relative path of each file opened for writing
+	mkdirGate          chan struct{}  // nil: ungated; else each Mkdir reply waits for one value (see GateMkdir)
 	refuseFwd          bool           // tcpip-forward always fails
 	stallDirect        bool           // direct-tcpip channel opens are never answered
 }
@@ -54,7 +59,16 @@ func Listen() (*Server, func(), error) {
 		return nil, nil, err
 	}
 	var once sync.Once
-	stop := func() { once.Do(func() { close(s.done); ln.Close() }) }
+	stop := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.stopped = true
+			s.mu.Unlock()
+			close(s.done)
+			ln.Close()
+		})
+	}
+	s.stop = stop
 	go func() {
 		for {
 			nc, err := ln.Accept()
@@ -77,6 +91,7 @@ func Start(t testing.TB) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(stop)
+	s.t = t
 	return s
 }
 
@@ -139,7 +154,14 @@ func (s *Server) ServeSFTP(root string) {
 	os.MkdirAll(filepath.Join(root, "home"), 0o755)
 	s.mu.Lock()
 	s.sftpRoot = root
+	t := s.t
 	s.mu.Unlock()
+	if t != nil {
+		// Registered after the caller made root, so it runs before root is
+		// removed: stop the server and let every SFTP request still being
+		// served finish, so none writes into a folder being deleted.
+		t.Cleanup(func() { s.stop(); s.sftpServes.Wait() })
+	}
 }
 
 // GateSFTP makes each SFTP ReadAt/WriteAt wait for one value from gate (nil: no gate).
@@ -148,6 +170,11 @@ func (s *Server) GateSFTP(gate chan struct{}) { s.mu.Lock(); s.sftpGate = gate; 
 // DenySFTP makes the listed SFTP commands ("Mkdir", "Rmdir", ...) fail with
 // permission denied, like an sftp-server run with -P.
 func (s *Server) DenySFTP(methods ...string) { s.mu.Lock(); s.sftpDeny = methods; s.mu.Unlock() }
+
+// GateMkdir makes each SFTP Mkdir make its folder and then hold its reply until
+// it takes one value from gate (nil: no gate), so a test can see a mkdir in
+// flight on disk.
+func (s *Server) GateMkdir(gate chan struct{}) { s.mu.Lock(); s.mkdirGate = gate; s.mu.Unlock() }
 
 // OnSFTPOpen calls fn with the root-relative path of each file the client
 // opens for writing, before the server opens it.
@@ -235,7 +262,17 @@ func (s *Server) session(ch ssh.Channel, reqs <-chan *ssh.Request) {
 			if stall {
 				continue // accepted, but never read from or written to
 			}
-			go s.serveSFTP(ch, root)
+			s.mu.Lock()
+			if s.stopped {
+				s.mu.Unlock()
+				continue
+			}
+			s.sftpServes.Add(1)
+			s.mu.Unlock()
+			go func() {
+				defer s.sftpServes.Done()
+				s.serveSFTP(ch, root)
+			}()
 		default:
 			req.Reply(false, nil)
 		}
