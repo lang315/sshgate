@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/lang315/sshgate/internal/sshx/sshtest"
 )
@@ -866,6 +867,56 @@ func TestFatalWithWideTreeInFlight(t *testing.T) {
 	case r := <-done:
 		if r.Fatal == nil {
 			t.Fatalf("%+v", r)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not end")
+	}
+}
+
+// A mkdir still in flight when the run is cancelled, and then cut short by the
+// channel closing (the hub's force-close after cancelGrace), is part of the
+// cancel, not a lost connection.
+func TestUploadMkdirCutShortByCancelIsNotFatal(t *testing.T) {
+	_, s, root := remote(t)
+	// its own connection: the cancel's force-close closes the whole SSH
+	// channel (sftp.Client.Close would wait for the gated reply)
+	cc := &ssh.ClientConfig{User: "u", Auth: []ssh.AuthMethod{ssh.Password("x")}, HostKeyCallback: ssh.InsecureIgnoreHostKey()}
+	conn, err := ssh.Dial("tcp", s.Addr(), cc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c, err := sftp.NewClient(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := wideTree(t, 3)
+	p, err := PlanUpload(context.Background(), c, []string{top}, "/home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	gate := make(chan struct{})
+	s.GateMkdir(gate)
+	defer close(gate)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan Result, 1)
+	go func() { done <- p.Run(ctx, c, false, nil) }()
+	made := filepath.Join(root, "home", filepath.Base(top))
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(made); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first mkdir never reached the server")
+		}
+	}
+	cancel()
+	conn.Close()
+	select {
+	case r := <-done:
+		if !r.Cancelled || r.Fatal != nil {
+			t.Fatalf("want a cancelled run with no Fatal, got %+v", r)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("run did not end")

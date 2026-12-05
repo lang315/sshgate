@@ -41,6 +41,7 @@ type Server struct {
 	sftpStall          bool           // accept the subsystem request but never serve it
 	sftpDeny           []string       // FileCmd methods refused with permission denied (see DenySFTP)
 	sftpOnOpen         func(p string) // called with the root-relative path of each file opened for writing
+	mkdirGate          chan struct{}  // nil: ungated; else each Mkdir reply waits for one value (see GateMkdir)
 	refuseFwd          bool           // tcpip-forward always fails
 	stallDirect        bool           // direct-tcpip channel opens are never answered
 }
@@ -169,6 +170,11 @@ func (s *Server) GateSFTP(gate chan struct{}) { s.mu.Lock(); s.sftpGate = gate; 
 // DenySFTP makes the listed SFTP commands ("Mkdir", "Rmdir", ...) fail with
 // permission denied, like an sftp-server run with -P.
 func (s *Server) DenySFTP(methods ...string) { s.mu.Lock(); s.sftpDeny = methods; s.mu.Unlock() }
+
+// GateMkdir makes each SFTP Mkdir make its folder and then hold its reply until
+// it takes one value from gate (nil: no gate), so a test can see a mkdir in
+// flight on disk.
+func (s *Server) GateMkdir(gate chan struct{}) { s.mu.Lock(); s.mkdirGate = gate; s.mu.Unlock() }
 
 // OnSFTPOpen calls fn with the root-relative path of each file the client
 // opens for writing, before the server opens it.
