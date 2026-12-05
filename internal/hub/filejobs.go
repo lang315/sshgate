@@ -216,7 +216,7 @@ func (j *fileJob) run(conflict string) error {
 	j.expire.Stop()
 	p := j.plan
 	j.mu.Unlock()
-	if j.op == files.OpUpload {
+	if j.op == files.OpUpload || j.op == files.OpDownload {
 		p.Channels = func(ctx context.Context) (*sftp.Client, error) { return j.extra.open(ctx, j.conn) }
 	}
 	j.h.auditFile(broker.FileRecord{Phase: "start", Action: string(j.op), Server: j.server, Host: j.dc.Host, Port: j.dc.Port,
