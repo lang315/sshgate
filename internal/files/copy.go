@@ -521,7 +521,9 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 		}
 	}
 	var sent int64
-	if splitting {
+	// Range workers reopen part by path; only a 0700 folder keeps another
+	// user from swapping a link in there first.
+	if splitting && !exposed {
 		sent, err = p.putRanges(ctx, dst, part, src, st.Size(), prog)
 	} else {
 		r := &ctxReader{ctx: ctx, r: src, prog: prog}
