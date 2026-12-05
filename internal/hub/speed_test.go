@@ -65,6 +65,18 @@ func TestTransferSpeed(t *testing.T) {
 		flatNames = append(flatNames, fmt.Sprintf("f%d", i))
 		must(t, os.WriteFile(filepath.Join(srcRoot, "flat", flatNames[i]), b, 0o644))
 	}
+	// root/wide: 100 x 4 KiB files in 25 sibling folders under one top folder,
+	// so folder creation can overlap (small is a chain, which cannot).
+	for i := 0; i < 25; i++ {
+		d := filepath.Join(srcRoot, "wide", "w"+strconv.Itoa(i))
+		must(t, os.MkdirAll(d, 0o755))
+		for j := 0; j < 4; j++ {
+			b := make([]byte, 4<<10)
+			_, err := rand.Read(b)
+			must(t, err)
+			must(t, os.WriteFile(filepath.Join(d, fmt.Sprintf("f%d", j)), b, 0o644))
+		}
+	}
 	must(t, os.MkdirAll(filepath.Join(srcRoot, "large"), 0o755))
 	big := make([]byte, 64<<20)
 	_, err := rand.Read(big)
@@ -75,13 +87,13 @@ func TestTransferSpeed(t *testing.T) {
 		name  string
 		files int
 		bytes int64
-	}{{"small", 100, 100 * 4 << 10}, {"flat", 100, 100 * 4 << 10}, {"large", 1, 64 << 20}}
+	}{{"small", 100, 100 * 4 << 10}, {"flat", 100, 100 * 4 << 10}, {"wide", 100, 100 * 4 << 10}, {"large", 1, 64 << 20}}
 
 	n := 0
 	for _, path := range []string{"job", "ai"} {
 		for _, dirn := range []string{"upload", "download"} {
 			for _, ld := range loads {
-				if ld.name == "flat" && dirn == "download" {
+				if (ld.name == "flat" || ld.name == "wide") && dirn == "download" {
 					continue
 				}
 				for _, rtt := range rtts {
