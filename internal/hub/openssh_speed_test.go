@@ -17,6 +17,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/lang315/sshgate/internal/config"
+	"github.com/lang315/sshgate/internal/files"
 )
 
 // TestOpenSSHSpeed: one large file uploaded by an app job (files.plan and
@@ -30,17 +31,7 @@ func TestOpenSSHSpeed(t *testing.T) {
 	if os.Getenv("SSHGATE_BENCH_OPENSSH") == "" {
 		t.Skip("set SSHGATE_BENCH_OPENSSH=1 to run the OpenSSH large-file benchmark")
 	}
-	rtts := []time.Duration{0, 20 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}
-	if s := os.Getenv("SSHGATE_BENCH_RTT"); s != "" {
-		rtts = nil
-		for _, f := range strings.Split(s, ",") {
-			ms, err := strconv.Atoi(strings.TrimSpace(f))
-			if err != nil || ms < 0 {
-				t.Fatalf("SSHGATE_BENCH_RTT: bad value %q", f)
-			}
-			rtts = append(rtts, time.Duration(ms)*time.Millisecond)
-		}
-	}
+	rtts := benchRTTs(t)
 	sftpServer := ""
 	for _, p := range []string{"/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server", "/usr/libexec/openssh/sftp-server"} {
 		if _, err := os.Stat(p); err == nil {
@@ -62,7 +53,8 @@ func TestOpenSSHSpeed(t *testing.T) {
 	}
 
 	// Private sshd on loopback; nothing of the user's real config is read.
-	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
 	hostKey, clientKey := filepath.Join(dir, "host"), filepath.Join(dir, "client")
 	for _, k := range []string{hostKey, clientKey} {
 		if out, err := exec.Command("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", k).CombinedOutput(); err != nil {
@@ -70,9 +62,11 @@ func TestOpenSSHSpeed(t *testing.T) {
 		}
 	}
 	ak := filepath.Join(dir, "authorized_keys")
-	pub, _ := os.ReadFile(clientKey + ".pub")
-	os.WriteFile(ak, pub, 0o600)
-	hpub, _ := os.ReadFile(hostKey + ".pub")
+	pub, err := os.ReadFile(clientKey + ".pub")
+	must(t, err)
+	must(t, os.WriteFile(ak, pub, 0o600))
+	hpub, err := os.ReadFile(hostKey + ".pub")
+	must(t, err)
 	hk, _, _, _, err := ssh.ParseAuthorizedKey(hpub)
 	if err != nil {
 		t.Fatal(err)
@@ -85,11 +79,11 @@ func TestOpenSSHSpeed(t *testing.T) {
 	port := fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
 	ln.Close()
 	conf := filepath.Join(dir, "sshd_config")
-	os.WriteFile(conf, []byte(strings.Join([]string{
+	must(t, os.WriteFile(conf, []byte(strings.Join([]string{
 		"Port " + port, "ListenAddress 127.0.0.1", "HostKey " + hostKey, "PidFile " + filepath.Join(dir, "sshd.pid"),
 		"AuthorizedKeysFile " + ak, "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no",
 		"Subsystem sftp " + sftpServer, "StrictModes no", "",
-	}, "\n")), 0o600)
+	}, "\n")), 0o600))
 	var sshdLog bytes.Buffer
 	d := exec.Command("/usr/sbin/sshd", "-D", "-e", "-f", conf)
 	d.Stderr = &sshdLog
@@ -108,8 +102,7 @@ func TestOpenSSHSpeed(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	sshdPort, _ := strconv.Atoi(port)
-	t.Logf("sshd: /usr/sbin/sshd -D -e -f %s (port %d, MaxSessions default)", conf, sshdPort)
+	t.Logf("sshd: /usr/sbin/sshd -D -e -f %s (port %s, MaxSessions default)", conf, port)
 
 	sizeMiB := envInt(t, "SSHGATE_BENCH_OPENSSH_MIB", 64)
 	runs := envInt(t, "SSHGATE_BENCH_OPENSSH_RUNS", 1)
@@ -126,19 +119,20 @@ func TestOpenSSHSpeed(t *testing.T) {
 		ns = append(ns, n)
 	}
 	size := sizeMiB << 20
-	srcRoot, _ := filepath.EvalSymlinks(t.TempDir())
+	srcRoot, err := filepath.EvalSymlinks(t.TempDir())
+	must(t, err)
 	srcFile := filepath.Join(srcRoot, "large", "big.bin")
-	os.MkdirAll(filepath.Dir(srcFile), 0o755)
+	must(t, os.MkdirAll(filepath.Dir(srcFile), 0o755))
 	big := make([]byte, size)
-	rand.Read(big)
-	os.WriteFile(srcFile, big, 0o644)
+	_, err = rand.Read(big)
+	must(t, err)
+	must(t, os.WriteFile(srcFile, big, 0o644))
 
 	for _, rtt := range rtts {
 		relay := latencyRelay(t, "127.0.0.1:"+port, rtt)
-		ceiling := 2.0 / maxf(rtt.Seconds(), 1e-9) // MiB/s: one 2 MiB window per RTT
-		cl := "inf"
+		cl := "inf" // MiB/s one channel cannot pass: one 2 MiB window per RTT
 		if rtt > 0 {
-			cl = fmt.Sprintf("%.1f", ceiling)
+			cl = fmt.Sprintf("%.1f", 2/rtt.Seconds())
 		}
 		for _, n := range ns {
 			for run := 1; run <= runs; run++ {
@@ -157,7 +151,7 @@ func TestOpenSSHSpeed(t *testing.T) {
 						t.Fatal(err)
 					}
 					rdir := filepath.Join(dir, fmt.Sprintf("job-%d-%d-%d", rtt.Milliseconds(), n, run))
-					os.MkdirAll(rdir, 0o755)
+					must(t, os.MkdirAll(rdir, 0o755))
 					ph := jobRun(t, fx, "u1", map[string]any{"server": "fs", "op": "upload", "sources": []string{filepath.Dir(srcFile)}, "dest": rdir})()
 					got, err := os.ReadFile(filepath.Join(rdir, "large", "big.bin"))
 					if err != nil || !bytes.Equal(got, big) {
@@ -183,9 +177,16 @@ func envInt(t *testing.T, name string, def int) int {
 	return n
 }
 
-func maxf(a, b float64) float64 {
-	if a > b {
-		return a
+// setSplit makes uploads of a file of size bytes or more use n channels for
+// the rest of the test (n 1 sends it whole, as before the split existed; 0
+// leaves the shipped constants).
+func setSplit(t *testing.T, size, n int) {
+	t.Helper()
+	switch n {
+	case 0:
+	case 1:
+		t.Cleanup(files.SetSplitForTest(1<<62, 4))
+	default:
+		t.Cleanup(files.SetSplitForTest(int64(size), n))
 	}
-	return b
 }

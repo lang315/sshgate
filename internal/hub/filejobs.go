@@ -294,8 +294,8 @@ type sftpSet struct {
 	all    map[io.Closer]struct{}
 }
 
-// errSetClosed: the job ended while a channel was being opened.
-var errSetClosed = errors.New("the transfer ended")
+// errTransferEnded: the job ended (closeAll ran) while a channel was being opened.
+var errTransferEnded = errors.New("the transfer ended")
 
 func (s *sftpSet) add(c io.Closer) bool {
 	s.mu.Lock()
@@ -354,6 +354,12 @@ func (s *sftpSet) open(ctx context.Context, conn *ssh.Client) (*sftp.Client, err
 	select {
 	case r := <-ch:
 		if r.err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return nil, errTransferEnded
+			}
 			return nil, r.err
 		}
 		pd.mu.Lock()
