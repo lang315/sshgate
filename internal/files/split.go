@@ -18,10 +18,10 @@ import (
 // as many SFTP channels (the transfer's own plus extra ones from
 // Plan.Channels). One number each, no user knob.
 const (
-	// 64 MiB job upload to OpenSSH, MiB/s at 20/100/200 ms RTT: N=1 61.7/13.3/6.7, 2 78.5/17.1/8.5, 3 94.7/19.2/10.2, 4 100.1/21.8/11.3, 6 111.4/24.2/12.6, 8 111.8/25.2/13.1
+	// 64 MiB job upload to OpenSSH, MiB/s at 20/100/200 ms RTT: N=1 61.7/13.3/6.7, 2 78.5/17.1/8.5, 3 94.7/19.2/10.2, 4 100.1/21.8/11.3, 6 111.4/24.2/12.6, 8 111.8/25.2/13.1 (before the path check below)
 	splitWorkers = 4
-	// 32 MiB, N=4 vs 1, MiB/s at 20/100 ms: 60.7 vs 48.1, 12.8 vs 10.1
-	splitMin = 32 << 20
+	// N=4 vs 1, MiB/s at 20/100/200 ms: 16 MiB 27.1/6.1/3.1 vs 29.4/7.0/3.6; 32 MiB 53.8/11.1/5.7 vs 48.0/10.4/5.1; 64 MiB 87.0/19.6/9.9 vs 59.6/12.9/6.6
+	splitMin = 64 << 20
 )
 
 // splitMinSize and splitCount are the constants as vars, so a test can split
@@ -30,11 +30,16 @@ var splitMinSize, splitCount atomic.Int64
 
 func init() { splitMinSize.Store(splitMin); splitCount.Store(splitWorkers) }
 
+// The two are atomics only as a race guard: a stalled transfer of an earlier
+// test may still read them when the next test sets them. Only tests and the
+// benchmark set them.
+
 // SetSplitMinForTest changes the split threshold and returns the undo. Tests only.
 func SetSplitMinForTest(n int64) (restore func()) { return SetSplitForTest(n, int(splitCount.Load())) }
 
 // SetSplitForTest changes the threshold and the channel count and returns the
-// undo. Tests and the benchmark only; not for use while a transfer runs.
+// undo. Only the OpenSSH benchmark changes the count (to choose it); every
+// other test keeps the default.
 func SetSplitForTest(minSize int64, workers int) (restore func()) {
 	oldMin, oldN := splitMinSize.Swap(minSize), splitCount.Swap(int64(workers))
 	return func() { splitMinSize.Store(oldMin); splitCount.Store(oldN) }
@@ -52,13 +57,25 @@ func safeRealDir(c *sftp.Client, dir string, uid uint32) (string, bool) {
 	if err != nil || !path.IsAbs(real) {
 		return "", false
 	}
+	prefixes := []string{"/"}
 	cur := "/"
-	for _, el := range append([]string{""}, strings.Split(strings.Trim(real, "/"), "/")...) {
+	for _, el := range strings.Split(strings.Trim(real, "/"), "/") {
 		if el != "" {
 			cur = path.Join(cur, el)
+			prefixes = append(prefixes, cur)
 		}
-		fi, err := c.Lstat(cur)
-		if err != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
+	}
+	// The folders are asked at once: one round trip, not one per level.
+	infos := make([]fs.FileInfo, len(prefixes))
+	errs := make([]error, len(prefixes))
+	var wg sync.WaitGroup
+	for i, pre := range prefixes {
+		wg.Add(1)
+		go func() { defer wg.Done(); infos[i], errs[i] = c.Lstat(pre) }()
+	}
+	wg.Wait()
+	for i, fi := range infos {
+		if errs[i] != nil || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
 			return "", false
 		}
 		st, ok := fi.Sys().(*sftp.FileStat)
@@ -67,9 +84,6 @@ func safeRealDir(c *sftp.Client, dir string, uid uint32) (string, bool) {
 		}
 		if fi.Mode().Perm()&0o022 != 0 && fi.Mode()&fs.ModeSticky == 0 {
 			return "", false
-		}
-		if el == "" && real == "/" {
-			break
 		}
 	}
 	return real, true
