@@ -90,12 +90,11 @@ func safeRealDir(c *sftp.Client, dir string, uid uint32) (string, bool) {
 var errSourceChanged = errors.New("the source changed while it was being sent")
 
 // rangeReader reads one byte range of the source, stops at the next chunk
-// once ctx is done, and adds what it read to the file's one running total.
+// once ctx is done, and reports what it read through add.
 type rangeReader struct {
-	ctx   context.Context
-	r     io.Reader
-	total *atomic.Int64
-	prog  func(int64)
+	ctx context.Context
+	r   io.Reader
+	add func(int64)
 }
 
 func (r *rangeReader) Read(b []byte) (int, error) {
@@ -104,7 +103,7 @@ func (r *rangeReader) Read(b []byte) (int, error) {
 	}
 	n, err := r.r.Read(b)
 	if n > 0 {
-		r.prog(r.total.Add(int64(n)))
+		r.add(int64(n))
 	}
 	return n, err
 }
@@ -112,13 +111,107 @@ func (r *rangeReader) Read(b []byte) (int, error) {
 // putRanges writes size bytes of src into part (created by the caller, whose
 // open handle is dst) as splitWorkers ranges. dst, on the transfer's own
 // channel c, is the first range worker; the others open part without create
-// or truncate, each on an extra channel from p.Channels. A range is claimed
-// by whichever worker is free, so a channel that cannot be had just leaves
-// its ranges to the workers there are, at least dst. Every worker has
-// stopped and every extra channel is closed when it returns; the caller
-// does mode, times and commit once, after a nil return. It reports the
-// bytes sent.
+// or truncate, each on an extra channel from p.Channels. See splitRanges.
 func (p *Plan) putRanges(ctx context.Context, dst *sftp.File, part string, src io.ReaderAt, size int64, prog func(int64)) (int64, error) {
+	return p.splitRanges(ctx, dst, size, prog, true,
+		func(cl *sftp.Client) (*sftp.File, error) { return cl.OpenFile(part, os.O_WRONLY) },
+		func(sctx context.Context, f *sftp.File, off, end int64, add func(int64)) error {
+			if _, err := f.Seek(off, io.SeekStart); err != nil {
+				return err
+			}
+			r := &rangeReader{ctx: sctx, r: io.NewSectionReader(src, off, end-off), add: add}
+			n, err := f.ReadFromWithConcurrency(r, 64)
+			if err == nil && n != end-off {
+				err = errSourceChanged
+			}
+			return err
+		})
+}
+
+// errSourceSwapped: a reopened remote source is not the file the transfer
+// opened first.
+var errSourceSwapped = errors.New("the remote file changed while it was being read")
+
+// sameRemoteFile reports whether b, a reopened handle's fstat, is the file a
+// is: same size, mode, mtime and, when both carry them, owner and group.
+func sameRemoteFile(a, b fs.FileInfo) bool {
+	if a.Size() != b.Size() || a.Mode() != b.Mode() || !a.ModTime().Equal(b.ModTime()) {
+		return false
+	}
+	sa, oka := a.Sys().(*sftp.FileStat)
+	sb, okb := b.Sys().(*sftp.FileStat)
+	return !oka || !okb || (sa.UID == sb.UID && sa.GID == sb.GID)
+}
+
+// getRanges reads size bytes of the remote file whose own handle is src
+// (fstat orig) into dst as splitWorkers ranges. The other workers reopen
+// real, the source's real path, on extra channels; a reopened handle whose
+// fstat differs from orig fails the file, so ranges of two files are never
+// stitched. See splitRanges.
+func (p *Plan) getRanges(ctx context.Context, src *sftp.File, orig fs.FileInfo, real string, dst io.WriterAt, prog func(int64)) (int64, error) {
+	size := orig.Size()
+	return p.splitRanges(ctx, src, size, prog, false,
+		func(cl *sftp.Client) (*sftp.File, error) {
+			f, err := cl.Open(real)
+			if err != nil {
+				return nil, err
+			}
+			fi, err := f.Stat()
+			if err != nil {
+				f.Close()
+				return nil, err
+			}
+			if !sameRemoteFile(orig, fi) {
+				f.Close()
+				return nil, errSourceSwapped
+			}
+			return f, nil
+		},
+		func(sctx context.Context, f *sftp.File, off, end int64, add func(int64)) error {
+			buf := make([]byte, getChunk)
+			for off < end {
+				if err := sctx.Err(); err != nil {
+					return err
+				}
+				b := buf[:min(int64(len(buf)), end-off)]
+				n, err := f.ReadAt(b, off)
+				if n < len(b) && (err == nil || err == io.EOF) {
+					err = errSourceChanged
+				} else if err == io.EOF {
+					err = nil // ReadAt may report EOF with a full buffer
+				}
+				if n > 0 {
+					if _, werr := dst.WriteAt(b[:n], off); werr != nil {
+						return werr
+					}
+					add(int64(n))
+					off += int64(n)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+}
+
+// getChunk is what one ReadAt asks for: pkg/sftp reads it as concurrent
+// requests, so it sets how long the pipe stays full between round trips.
+const getChunk = 4 << 20
+
+// splitRanges moves size bytes as splitCount ranges. own, on the transfer's
+// own channel, is the first worker; the others get a handle from open on an
+// extra channel of p.Channels. open returning errSourceSwapped fails the
+// file; any other error just leaves that worker out. A range is claimed by
+// whichever worker is free, so a channel that cannot be had leaves its ranges
+// to the workers there are, at least own. do moves [off, end) and reports
+// bytes through add. Every worker has stopped and every extra channel is
+// closed when it returns; the caller does mode, times and commit once, after
+// a nil return. It reports the bytes moved. A write's handle (writing) fails
+// the file when its Close fails.
+func (p *Plan) splitRanges(ctx context.Context, own *sftp.File, size int64, prog func(int64), writing bool,
+	open func(*sftp.Client) (*sftp.File, error),
+	do func(ctx context.Context, f *sftp.File, off, end int64, add func(int64)) error) (int64, error) {
 	count := splitCount.Load()
 	sctx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -137,23 +230,14 @@ func (p *Plan) putRanges(ctx context.Context, dst *sftp.File, part string, src i
 		mu.Unlock()
 		stop()
 	}
+	add := func(n int64) { prog(sent.Add(n)) }
 	work := func(f *sftp.File) {
 		for {
 			i := next.Add(1) - 1
 			if i >= count || sctx.Err() != nil {
 				return
 			}
-			off, end := size*i/count, size*(i+1)/count
-			if _, err := f.Seek(off, io.SeekStart); err != nil {
-				fail(err)
-				return
-			}
-			r := &rangeReader{ctx: sctx, r: io.NewSectionReader(src, off, end-off), total: &sent, prog: prog}
-			n, err := f.ReadFromWithConcurrency(r, 64)
-			if err == nil && n != end-off {
-				err = errSourceChanged
-			}
-			if err != nil {
+			if err := do(sctx, f, size*i/count, size*(i+1)/count, add); err != nil {
 				fail(err)
 				return
 			}
@@ -169,17 +253,20 @@ func (p *Plan) putRanges(ctx context.Context, dst *sftp.File, part string, src i
 				return // refused or too late: the other workers carry on
 			}
 			defer cl.Close()
-			f, err := cl.OpenFile(part, os.O_WRONLY)
+			f, err := open(cl)
 			if err != nil {
+				if errors.Is(err, errSourceSwapped) {
+					fail(err)
+				}
 				return
 			}
 			work(f)
-			if err := f.Close(); err != nil {
+			if err := f.Close(); err != nil && writing {
 				fail(err)
 			}
 		}()
 	}
-	work(dst)
+	work(own)
 	noMore()
 	wg.Wait()
 	mu.Lock()
