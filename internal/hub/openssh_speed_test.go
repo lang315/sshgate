@@ -2,6 +2,7 @@ package hub
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"fmt"
 	"net"
@@ -26,7 +27,9 @@ import (
 // SSHGATE_BENCH_OPENSSH_N is a comma-separated list of channel counts (default
 // "0": the shipped constants; 1 sends the file whole, as before the split existed);
 // SSHGATE_BENCH_OPENSSH_MIB the file's size (default 64); SSHGATE_BENCH_OPENSSH_RUNS
-// the runs per cell (default 1). Each run prints one RESULT line.
+// the runs per cell (default 1). SSHGATE_BENCH_OPENSSH_PATH is a comma-separated
+// list of "job" (an app-job upload, the default) and "ai" (an auto-allowed AI
+// upload, timed whole). Each run prints one RESULT line.
 func TestOpenSSHSpeed(t *testing.T) {
 	if os.Getenv("SSHGATE_BENCH_OPENSSH") == "" {
 		t.Skip("set SSHGATE_BENCH_OPENSSH=1 to run the OpenSSH large-file benchmark")
@@ -118,6 +121,15 @@ func TestOpenSSHSpeed(t *testing.T) {
 		}
 		ns = append(ns, n)
 	}
+	paths := strings.Split(strings.TrimSpace(os.Getenv("SSHGATE_BENCH_OPENSSH_PATH")), ",")
+	if paths[0] == "" {
+		paths = []string{"job"}
+	}
+	for _, p := range paths {
+		if p != "job" && p != "ai" {
+			t.Fatalf("SSHGATE_BENCH_OPENSSH_PATH: bad value %q", p)
+		}
+	}
 	size := sizeMiB << 20
 	srcRoot, err := filepath.EvalSymlinks(t.TempDir())
 	must(t, err)
@@ -134,32 +146,45 @@ func TestOpenSSHSpeed(t *testing.T) {
 		if rtt > 0 {
 			cl = fmt.Sprintf("%.1f", 2/rtt.Seconds())
 		}
-		for _, n := range ns {
-			for run := 1; run <= runs; run++ {
-				t.Run(fmt.Sprintf("job/upload/%dms/N%d/run%d", rtt.Milliseconds(), n, run), func(t *testing.T) {
-					setSplit(t, size, n)
-					fx, _ := aiFiles(t)
-					if err := config.Update(fx.store, fx.h.deps.MasterKey, func(f *config.File) error {
-						s := &f.Servers[0]
-						s.Host, s.Port, s.User, s.Auth = "127.0.0.1", relay, me.Username, "key"
-						s.KeyPath, s.HostKey, s.HostKeyAlgo = clientKey, fp, "ssh-ed25519"
-						return nil
-					}); err != nil {
-						t.Fatal(err)
-					}
-					if err := fx.h.Reload(); err != nil {
-						t.Fatal(err)
-					}
-					rdir := filepath.Join(dir, fmt.Sprintf("job-%d-%d-%d", rtt.Milliseconds(), n, run))
-					must(t, os.MkdirAll(rdir, 0o755))
-					ph := jobRun(t, fx, "u1", map[string]any{"server": "fs", "op": "upload", "sources": []string{filepath.Dir(srcFile)}, "dest": rdir})()
-					got, err := os.ReadFile(filepath.Join(rdir, "large", "big.bin"))
-					if err != nil || !bytes.Equal(got, big) {
-						t.Fatalf("result differs: %v", err)
-					}
-					secs := ph.run.Seconds() // run only: the plan is a different cost
-					t.Logf("RESULT path=job dir=upload rtt=%dms mib=%d channels=%d run=%d secs=%.2f MiB/s=%.2f ceiling(2MiB/RTT, per channel)=%s", rtt.Milliseconds(), sizeMiB, n, run, secs, float64(sizeMiB)/secs, cl)
-				})
+		for _, path := range paths {
+			for _, n := range ns {
+				for run := 1; run <= runs; run++ {
+					t.Run(fmt.Sprintf("%s/upload/%dms/N%d/run%d", path, rtt.Milliseconds(), n, run), func(t *testing.T) {
+						setSplit(t, size, n)
+						fx, _ := aiFiles(t)
+						if err := config.Update(fx.store, fx.h.deps.MasterKey, func(f *config.File) error {
+							s := &f.Servers[0]
+							s.Host, s.Port, s.User, s.Auth = "127.0.0.1", relay, me.Username, "key"
+							s.KeyPath, s.HostKey, s.HostKeyAlgo = clientKey, fp, "ssh-ed25519"
+							return nil
+						}); err != nil {
+							t.Fatal(err)
+						}
+						if err := fx.h.Reload(); err != nil {
+							t.Fatal(err)
+						}
+						rdir := filepath.Join(dir, fmt.Sprintf("%s-%d-%d-%d", path, rtt.Milliseconds(), n, run))
+						must(t, os.MkdirAll(rdir, 0o755))
+						var secs float64
+						if path == "ai" {
+							must(t, fx.h.SetAutoAllow("fs", "15m"))
+							start := time.Now()
+							resp, err := fx.h.Transfer(context.Background(), TransferRequest{Client: "bench", Server: "fs", Op: files.OpUpload, Root: srcRoot, Local: []string{"large"}, Remote: []string{rdir}})
+							secs = time.Since(start).Seconds()
+							if err != nil || resp.Files != 1 {
+								t.Fatalf("transfer: %+v %v", resp, err)
+							}
+						} else {
+							ph := jobRun(t, fx, "u1", map[string]any{"server": "fs", "op": "upload", "sources": []string{filepath.Dir(srcFile)}, "dest": rdir})()
+							secs = ph.run.Seconds() // run only: the plan is a different cost
+						}
+						got, err := os.ReadFile(filepath.Join(rdir, "large", "big.bin"))
+						if err != nil || !bytes.Equal(got, big) {
+							t.Fatalf("result differs: %v", err)
+						}
+						t.Logf("RESULT path=%s dir=upload rtt=%dms mib=%d channels=%d run=%d secs=%.2f MiB/s=%.2f ceiling(2MiB/RTT, per channel)=%s", path, rtt.Milliseconds(), sizeMiB, n, run, secs, float64(sizeMiB)/secs, cl)
+					})
+				}
 			}
 		}
 	}

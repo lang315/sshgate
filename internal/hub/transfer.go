@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pkg/sftp"
+
 	"github.com/lang315/sshgate/internal/broker"
 	"github.com/lang315/sshgate/internal/config"
 	"github.com/lang315/sshgate/internal/files"
@@ -291,6 +293,7 @@ type aiTransfer struct {
 	cancel context.CancelFunc
 	mu     sync.Mutex
 	reason string
+	extra  sftpSet // the extra channels of a split upload; every end closes them
 }
 
 func (t *aiTransfer) serverName() string { return t.server }
@@ -325,7 +328,7 @@ func (h *Hub) runTransfer(ctx context.Context, r TransferRequest, dc sshx.DialCo
 		return fail("error", "project folder: "+err.Error(), ErrProjectFolder)
 	}
 	defer root.Close()
-	c, err := h.Registry().Get(r.Server, dc).NewSFTP()
+	c, conn, err := h.Registry().Get(r.Server, dc).NewSFTPOn()
 	if err != nil {
 		t.mu.Lock()
 		reason := t.reason
@@ -338,6 +341,7 @@ func (h *Hub) runTransfer(ctx context.Context, r TransferRequest, dc sshx.DialCo
 	}
 	done := make(chan struct{})
 	defer c.Close()
+	defer t.extra.closeAll()
 	defer close(done) // runs first: the grace closer below must see done before c closes
 	// ctx alone does not stop pkg/sftp's calls: after cancelGrace the
 	// channel is closed, as for a UI job.
@@ -347,6 +351,7 @@ func (h *Hub) runTransfer(ctx context.Context, r TransferRequest, dc sshx.DialCo
 			case <-done:
 			default:
 				c.Close()
+				t.extra.closeAll()
 			}
 		})
 	})
@@ -355,6 +360,9 @@ func (h *Hub) runTransfer(ctx context.Context, r TransferRequest, dc sshx.DialCo
 	var p *files.Plan
 	if r.Op == files.OpUpload {
 		p, err = files.PlanUploadIn(ctx, c, root, r.Local, r.Remote[0])
+		if err == nil { // same connection as c, never a redial; a download never splits
+			p.Channels = func(ctx context.Context) (*sftp.Client, error) { return t.extra.open(ctx, conn) }
+		}
 	} else {
 		dest, oerr := root.OpenRoot(r.Local[0])
 		if oerr != nil {
