@@ -98,6 +98,8 @@ func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, prog
 	// sem bounds every in-flight worker: files, folders being made, and the
 	// final folder modes.
 	sem := make(chan struct{}, fileWorkers)
+	// split lets one split file at a time use the extra channels.
+	split := make(chan struct{}, 1)
 	created := make([]bool, len(p.items)) // folders this run made; their final mode is set last
 	dirs := map[string]*dirState{}        // by path; read only by the dispatching goroutine
 	// A no-replace server would fail every conflicting upload at commit time
@@ -248,7 +250,7 @@ dispatch:
 			if p.Op == OpDownload {
 				n, err = p.download(wctx, c, it, overwrite && it.exists, prog)
 			} else {
-				n, err = p.upload(wctx, c, it, overwrite && it.exists, inPrivate, prog)
+				n, err = p.upload(wctx, c, it, overwrite && it.exists, inPrivate, split, prog)
 			}
 			*o = outcome{set: true, file: true, n: n, err: err}
 			if err == nil {
@@ -451,7 +453,7 @@ func commitLocal(root *os.Root, part, final string, replace bool) error {
 	return root.Rename(part, final)
 }
 
-func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inPrivate bool, prog func(int64)) (int64, error) {
+func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inPrivate bool, split chan struct{}, prog func(int64)) (int64, error) {
 	final := path.Join(p.dest, it.rel)
 	part := path.Join(path.Dir(final), partName(path.Base(final)))
 	// it.root.Open follows an in-root symlink; a source swapped for one after
@@ -468,8 +470,20 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 		return 0, bare(err)
 	}
 	defer src.Close()
-	if st, err := src.Stat(); err != nil || !st.Mode().IsRegular() || !os.SameFile(lfi, st) {
+	st, err := src.Stat()
+	if err != nil || !st.Mode().IsRegular() || !os.SameFile(lfi, st) {
 		return 0, errNotRegular
+	}
+	// A big file waits here for the transfer's split slot (a pool slot is
+	// held meanwhile); the part file does not exist yet.
+	splitting := p.Channels != nil && st.Size() >= splitMinSize.Load()
+	if splitting {
+		select {
+		case split <- struct{}{}:
+			defer func() { <-split }()
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
 	}
 	// pkg/sftp v1.13.11 has no create-with-attributes open: the server creates
 	// the part file at its own default mode, and a chmod cannot revoke an fd
@@ -506,8 +520,14 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 			return 0, err
 		}
 	}
-	r := &ctxReader{ctx: ctx, r: src, prog: prog}
-	_, err = dst.ReadFromWithConcurrency(r, 64)
+	var sent int64
+	if splitting {
+		sent, err = p.putRanges(ctx, dst, part, src, st.Size(), prog)
+	} else {
+		r := &ctxReader{ctx: ctx, r: src, prog: prog}
+		_, err = dst.ReadFromWithConcurrency(r, 64)
+		sent = r.n
+	}
 	if err == nil {
 		err = dst.Chmod(uploadMode(it.mode))
 	}
@@ -522,9 +542,9 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 	}
 	if err != nil {
 		c.Remove(part)
-		return r.n, bare(err)
+		return sent, bare(err)
 	}
-	return r.n, nil
+	return sent, nil
 }
 
 func commitRemote(c *sftp.Client, part, final string, replace bool) error {
