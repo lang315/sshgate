@@ -170,7 +170,19 @@ func (h *rootFS) Filecmd(r *sftp.Request) error {
 		if fi, err := h.root.Stat(path.Dir(p)); err == nil {
 			mode |= fi.Mode() & fs.ModeSetgid
 		}
-		return h.root.Chmod(p, mode)
+		if err := h.root.Chmod(p, mode); err != nil {
+			return err
+		}
+		h.srv.mu.Lock()
+		gate := h.srv.mkdirGate
+		h.srv.mu.Unlock()
+		if gate != nil { // the folder exists; only the reply waits
+			select {
+			case <-gate:
+			case <-h.srv.done:
+			}
+		}
+		return nil
 	case "Link":
 		return h.root.Link(p, rel(r.Target))
 	case "Symlink": // Filepath is the link's target, Target the link itself
