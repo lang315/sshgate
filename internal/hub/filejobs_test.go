@@ -717,3 +717,151 @@ func TestJobUploadPlanManyTopLevelSources(t *testing.T) {
 		t.Fatalf("done %v", d)
 	}
 }
+
+// wideJobTree writes tree/wNN/{f0..f3,sub/f0..f3} for n sibling folders, the
+// folders with their own mode and mtime, and returns its root.
+func wideJobTree(t *testing.T, n int) string {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "tree")
+	mt := time.Unix(1_700_000_000, 0)
+	var dirs []string
+	for i := 0; i < n; i++ {
+		for _, d := range []string{fmt.Sprintf("w%02d", i), filepath.Join(fmt.Sprintf("w%02d", i), "sub")} {
+			dir := filepath.Join(root, d)
+			os.MkdirAll(dir, 0o755)
+			dirs = append(dirs, dir)
+			for f := 0; f < 4; f++ {
+				os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d", f)), bytes.Repeat([]byte{byte(i + f)}, 100+i*f), 0o644)
+			}
+		}
+	}
+	dirs = append(dirs, root)
+	for i := len(dirs) - 1; i >= 0; i-- { // children first: a file write moves its folder's mtime
+		os.Chmod(dirs[i], 0o750)
+		os.Chtimes(dirs[i], mt, mt)
+	}
+	return root
+}
+
+// sameDirs fails unless every folder under a is under b with the same
+// permission bits and mtime.
+func sameDirs(t *testing.T, a, b string) {
+	t.Helper()
+	n := 0
+	filepath.WalkDir(a, func(p string, de fs.DirEntry, err error) error {
+		if err != nil || !de.IsDir() {
+			return nil
+		}
+		rel, _ := filepath.Rel(a, p)
+		n++
+		ai, _ := os.Stat(p)
+		bi, err := os.Stat(filepath.Join(b, rel))
+		if err != nil {
+			t.Errorf("%s: %v", rel, err)
+			return nil
+		}
+		if ai.Mode().Perm() != bi.Mode().Perm() || !ai.ModTime().Equal(bi.ModTime()) {
+			t.Errorf("folder %s differs: mode %v/%v mtime %v/%v", rel, ai.Mode().Perm(), bi.Mode().Perm(), ai.ModTime(), bi.ModTime())
+		}
+		return nil
+	})
+	if n != 51 {
+		t.Fatalf("%d folders compared, want 51", n)
+	}
+}
+
+// TestJobWideTreeRoundTrip: 25 sibling folders are made concurrently; every
+// file and folder, upload and download, comes out with its bytes, mode and
+// mtime, and the folders keep theirs although files were written into them.
+func TestJobWideTreeRoundTrip(t *testing.T) {
+	fx := filesHub(t)
+	src := wideJobTree(t, 25)
+	plan(t, fx, map[string]any{"id": "w1", "server": "fs", "op": "upload", "sources": []string{src}, "dest": "/home"})
+	d := run(t, fx, "w1", "skip")
+	if d["copied"] != float64(200) || d["errorCount"] != float64(0) {
+		t.Fatalf("done %v", d)
+	}
+	sameTree(t, src, filepath.Join(fx.root, "home", "tree"))
+	sameDirs(t, src, filepath.Join(fx.root, "home", "tree"))
+	noPartFiles(t, filepath.Join(fx.root, "home"))
+
+	dest := t.TempDir()
+	plan(t, fx, map[string]any{"id": "w2", "server": "fs", "op": "download", "sources": []string{"/home/tree"}, "dest": dest})
+	d = run(t, fx, "w2", "skip")
+	if d["copied"] != float64(200) || d["errorCount"] != float64(0) {
+		t.Fatalf("done %v", d)
+	}
+	sameTree(t, src, filepath.Join(dest, "tree"))
+	sameDirs(t, src, filepath.Join(dest, "tree"))
+	noPartFiles(t, dest)
+}
+
+// TestJobWideFailedFoldersKeepOrderAndCap: several sibling folders fail to be
+// made (something took their names after the plan); each fails with
+// everything beneath it, the other folders copy, the error cap holds, and two
+// runs list the same errors in the same order.
+func TestJobWideFailedFoldersKeepOrderAndCap(t *testing.T) {
+	fx := filesHub(t)
+	src := wideJobTree(t, 25)
+	var sources []string
+	for i := 0; i < 25; i++ {
+		sources = append(sources, filepath.Join(src, fmt.Sprintf("w%02d", i)))
+	}
+	var lists [2][]string
+	for i := range lists {
+		dest := fmt.Sprintf("/home/run%d", i)
+		os.Mkdir(filepath.Join(fx.root, dest), 0o755)
+		id := fmt.Sprintf("wf%d", i)
+		plan(t, fx, map[string]any{"id": id, "server": "fs", "op": "upload", "sources": sources, "dest": dest})
+		for _, b := range []string{"w03", "w11", "w17"} {
+			os.WriteFile(filepath.Join(fx.root, dest, b), []byte("x"), 0o644)
+		}
+		d := run(t, fx, id, "skip")
+		// each failed folder: itself, its 4 files, "sub" and its 4 files
+		if d["copied"] != float64(22*8) || d["errorCount"] != float64(30) || len(d["errors"].([]any)) != files.MaxErrors {
+			t.Fatalf("done %v", d)
+		}
+		for j, e := range d["errors"].([]any) {
+			msg := strings.ReplaceAll(e.(string), fmt.Sprintf("run%d", i), "runN") // the server's message names the destination
+			if j == 0 && !strings.HasPrefix(msg, "w03: ") {
+				t.Fatalf("first error %q, want w03's own", msg)
+			}
+			if j > 0 && !strings.Contains(msg, "could not be created") && !strings.HasPrefix(msg, "w11: ") {
+				t.Fatalf("error %d is %q", j, msg)
+			}
+			lists[i] = append(lists[i], msg)
+		}
+		if b, _ := os.ReadFile(filepath.Join(fx.root, dest, "w24", "sub", "f3")); len(b) == 0 {
+			t.Fatal("w24 not copied")
+		}
+		noPartFiles(t, filepath.Join(fx.root, dest))
+	}
+	if strings.Join(lists[0], "\n") != strings.Join(lists[1], "\n") {
+		t.Fatalf("error lists differ:\n%v\n%v", lists[0], lists[1])
+	}
+}
+
+// TestJobWideCancelLeavesNothing: a cancel while sibling folders are being
+// made and filled ends the job within the grace and leaves no part file or
+// staging folder.
+func TestJobWideCancelLeavesNothing(t *testing.T) {
+	fx := filesHub(t)
+	src := wideJobTree(t, 25)
+	plan(t, fx, map[string]any{"id": "wc", "server": "fs", "op": "upload", "sources": []string{src}, "dest": "/home"})
+	gate := make(chan struct{})
+	fx.srv.GateSFTP(gate)
+	if err := fx.c.Call(context.Background(), "files.run", map[string]any{"id": "wc", "conflict": "skip"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		gate <- struct{}{}
+	}
+	start := time.Now()
+	sendNote(t, fx.w, "files.cancel", map[string]any{"id": "wc"})
+	close(gate)
+	d := waitNote(t, fx.notes, "files.done", "wc")
+	if d["cancelled"] != true || time.Since(start) > cancelGrace+time.Second {
+		t.Fatalf("done %v after %v", d, time.Since(start))
+	}
+	noPartFiles(t, filepath.Join(fx.root, "home"))
+}

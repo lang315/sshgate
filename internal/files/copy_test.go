@@ -670,3 +670,204 @@ func TestFatalWithManyFilesInFlight(t *testing.T) {
 		t.Fatal("run did not end")
 	}
 }
+
+// wideTree writes top/wNN/{f0..f2,sub/f0..f2} for n sibling folders.
+func wideTree(t *testing.T, n int) string {
+	t.Helper()
+	top := filepath.Join(t.TempDir(), "top")
+	for i := 0; i < n; i++ {
+		for _, d := range []string{"w" + string(rune('a'+i/10)) + string(rune('0'+i%10)), filepath.Join("w"+string(rune('a'+i/10))+string(rune('0'+i%10)), "sub")} {
+			for j := 0; j < 3; j++ {
+				write(t, filepath.Join(top, d, "f"+string(rune('0'+j))), strings.Repeat("w", 100+j), 0o644)
+			}
+		}
+	}
+	return top
+}
+
+// Sibling folders are made concurrently, but each is 0700 before any part
+// file is created in it, and gets its final mode only afterwards.
+func TestUploadWideTreeFoldersArePrivateBeforeAnyFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits")
+	}
+	c, s, root := remote(t)
+	top := wideTree(t, 20)
+	opens := recordOpens(t, s, root)
+	if r := upload(t, c, top, "/home"); r.Copied != 120 || r.Errors.Count != 0 {
+		t.Fatalf("%+v", r)
+	}
+	want := regexp.MustCompile(`^home/top/w[ab][0-9](/sub)?/\.f[0-2]\.[0-9a-f]+\.sshgate-part$`)
+	if len(*opens) != 120 {
+		t.Fatalf("%d part files opened, want 120", len(*opens))
+	}
+	for _, o := range *opens {
+		if !want.MatchString(o.path) || o.dir.Perm() != 0o700 {
+			t.Fatalf("opened %s in a folder of mode %v, want a part file in a 0700 folder", o.path, o.dir.Perm())
+		}
+	}
+	// after the run the folders have their source's mode
+	for _, d := range []string{"top", "top/wa0", "top/wa0/sub", "top/wb9/sub"} {
+		if fi, err := os.Stat(filepath.Join(root, "home", d)); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Fatalf("%s: %v %v", d, fi, err)
+		}
+	}
+	noParts(t, filepath.Join(root, "home"))
+}
+
+// A folder keeps its final mode and mtime from the source only once every
+// file in it is written: read-only folders are uploaded whole, and their
+// mtimes are not moved by the files that went in.
+func TestUploadFinalFolderModesAndTimesComeLast(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX permission bits and a non-root user")
+	}
+	c, _, root := remote(t)
+	top := wideTree(t, 12)
+	mt := time.Unix(1_700_000_000, 0)
+	var dirs []string
+	filepath.WalkDir(top, func(p string, d fs.DirEntry, _ error) error {
+		if d.IsDir() {
+			dirs = append(dirs, p)
+		}
+		return nil
+	})
+	for i := len(dirs) - 1; i >= 0; i-- { // children first
+		os.Chtimes(dirs[i], mt, mt)
+		os.Chmod(dirs[i], 0o555)
+	}
+	t.Cleanup(func() {
+		for _, d := range dirs {
+			os.Chmod(d, 0o755)
+		}
+		filepath.WalkDir(filepath.Join(root, "home"), func(p string, d fs.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	})
+	if r := upload(t, c, top, "/home"); r.Copied != 72 || r.Errors.Count != 0 {
+		t.Fatalf("%+v", r)
+	}
+	n := 0
+	filepath.WalkDir(filepath.Join(root, "home", "top"), func(p string, d fs.DirEntry, _ error) error {
+		if d.IsDir() {
+			n++
+			fi, _ := d.Info()
+			if fi.Mode().Perm() != 0o555 || !fi.ModTime().Equal(mt) {
+				t.Errorf("%s: mode %v mtime %v, want 0555 and %v", p, fi.Mode().Perm(), fi.ModTime(), mt)
+			}
+		}
+		return nil
+	})
+	if n != 25 {
+		t.Fatalf("%d folders, want 25", n)
+	}
+}
+
+// A folder that cannot be made fails itself and everything beneath it, at any
+// depth, with the parent error; the other folders still copy. Two runs of the
+// same failing tree list the same errors in the same order.
+func TestUploadFailedFolderFailsEverythingBeneathIt(t *testing.T) {
+	c, _, root := remote(t)
+	src := t.TempDir()
+	for _, f := range []string{"a/f1", "bad/f", "bad/sub/f", "bad/sub/deeper/f", "c/f"} {
+		write(t, filepath.Join(src, f), f, 0o644)
+	}
+	var lists [2][]string
+	for i := range lists {
+		dest := "/home/run" + string(rune('0'+i))
+		os.Mkdir(filepath.Join(root, dest), 0o755)
+		p, err := PlanUpload(context.Background(), c, []string{filepath.Join(src, "a"), filepath.Join(src, "bad"), filepath.Join(src, "c")}, dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(root, dest, "bad"), "in the way", 0o644) // after the plan: its mkdir fails
+		r := p.Run(context.Background(), c, false, nil)
+		p.Close()
+		if r.Copied != 2 || r.Errors.Count != 6 || r.Fatal != nil {
+			t.Fatalf("%+v", r)
+		}
+		for _, e := range r.Errors.List { // the server's message names the destination
+			lists[i] = append(lists[i], strings.ReplaceAll(e, dest[1:], "DEST"))
+		}
+		for j, name := range []string{"bad", "bad/f", "bad/sub", "bad/sub/deeper", "bad/sub/deeper/f", "bad/sub/f"} {
+			if !strings.HasPrefix(r.Errors.List[j], name+": ") {
+				t.Fatalf("error %d is %q, want one for %s", j, r.Errors.List[j], name)
+			}
+			if j > 0 && !strings.Contains(r.Errors.List[j], "could not be created") {
+				t.Fatalf("error %d is %q, want the parent error", j, r.Errors.List[j])
+			}
+		}
+		for _, f := range []string{"a/f1", "c/f"} {
+			if read(t, filepath.Join(root, dest, f)) != f {
+				t.Fatalf("%s not copied", f)
+			}
+		}
+		noParts(t, filepath.Join(root, dest))
+	}
+	if strings.Join(lists[0], "\n") != strings.Join(lists[1], "\n") {
+		t.Fatalf("lists differ:\n%v\n%v", lists[0], lists[1])
+	}
+}
+
+// A cancel in the middle of a wide upload ends it and leaves no part file or
+// staging folder.
+func TestUploadWideTreeCancelLeavesNothing(t *testing.T) {
+	c, s, root := remote(t)
+	top := wideTree(t, 20)
+	p, err := PlanUpload(context.Background(), c, []string{top}, "/home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	gate := make(chan struct{})
+	s.GateSFTP(gate)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan Result, 1)
+	go func() { done <- p.Run(ctx, c, false, nil) }()
+	for i := 0; i < 3; i++ {
+		gate <- struct{}{}
+	}
+	cancel()
+	close(gate)
+	select {
+	case r := <-done:
+		if !r.Cancelled || r.Copied >= 120 {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not end")
+	}
+	noParts(t, filepath.Join(root, "home"))
+}
+
+// The connection dying while sibling folders are being made and filled ends
+// the run with Fatal, promptly.
+func TestFatalWithWideTreeInFlight(t *testing.T) {
+	c, s, _ := remote(t)
+	top := wideTree(t, 20)
+	p, err := PlanUpload(context.Background(), c, []string{top}, "/home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	gate := make(chan struct{})
+	s.GateSFTP(gate)
+	done := make(chan Result, 1)
+	go func() { done <- p.Run(context.Background(), c, false, nil) }()
+	for i := 0; i < 3; i++ {
+		gate <- struct{}{}
+	}
+	go c.Close()
+	close(gate)
+	select {
+	case r := <-done:
+		if r.Fatal == nil {
+			t.Fatalf("%+v", r)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not end")
+	}
+}
