@@ -407,3 +407,69 @@ func TestSplitSourceGrowingFailsTheFile(t *testing.T) {
 		t.Fatalf("left in home: %v", ents)
 	}
 }
+
+// Range workers reopen the part file by path, so every folder above it must be
+// out of reach of other users: not group/other writable unless sticky.
+func TestSplitOnlyWhenNoOneCanRedirectThePartPath(t *testing.T) {
+	if !posixModes {
+		t.Skip("POSIX modes")
+	}
+	defer SetSplitMinForTest(1 << 20)()
+	for _, tc := range []struct {
+		name  string
+		mode  os.FileMode
+		split bool
+	}{
+		{"group-writable, no sticky bit", 0o775, false},
+		{"world-writable, no sticky bit", 0o777, false},
+		{"sticky world-writable", 0o777 | os.ModeSticky, true},
+		{"plain 0755", 0o755, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newSplitRig(t)
+			dir := filepath.Join(g.root, "home", "dest")
+			os.MkdirAll(dir, 0o755)
+			if err := os.Chmod(dir, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			src, want := bigSource(t, 3<<20)
+			p, err := PlanUpload(context.Background(), g.c, []string{src}, "/home/dest")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			p.Channels = g.channels
+			if r := p.Run(context.Background(), g.c, false, nil); r.Copied != 1 || r.Errors.Count != 0 {
+				t.Fatalf("%+v", r)
+			}
+			if got := g.asked.Load() > 0; got != tc.split {
+				t.Fatalf("split = %v (asked %d), want %v", got, g.asked.Load(), tc.split)
+			}
+			if got, _ := os.ReadFile(filepath.Join(dir, "big.bin")); !bytes.Equal(got, want) {
+				t.Fatal("content differs")
+			}
+		})
+	}
+}
+
+// A folder above the part file owned by someone else (not root) is just as
+// redirectable: the test server's folders are ours, so ask as another uid.
+func TestSafeRealDirNeedsOwnerOrRoot(t *testing.T) {
+	if !posixModes {
+		t.Skip("POSIX modes")
+	}
+	g := newSplitRig(t)
+	dir := filepath.Join(g.root, "home", "d")
+	os.MkdirAll(dir, 0o755)
+	fi, _ := os.Stat(dir)
+	uid := fileUID(t, fi)
+	if real, ok := safeRealDir(g.c, "/home/d", uid); !ok || real != "/home/d" {
+		t.Fatalf("own folders: %q %v", real, ok)
+	}
+	if _, ok := safeRealDir(g.c, "/home/d", uid+1); ok {
+		t.Fatal("folders of another user passed")
+	}
+	if _, ok := safeRealDir(g.c, "/home/missing", uid); ok {
+		t.Fatal("a missing folder passed")
+	}
+}
