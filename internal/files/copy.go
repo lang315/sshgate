@@ -53,17 +53,6 @@ func hasPosixRename(c *sftp.Client) bool {
 	return ok
 }
 
-// under reports whether rel names something inside one of dirs, folders
-// whose creation failed this run, so nothing under them is written.
-func under(rel string, dirs []string) bool {
-	for _, d := range dirs {
-		if rel == d || strings.HasPrefix(rel, d+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 // Run carries out the plan once. overwrite applies to files that existed at
 // plan time; nothing else is ever replaced.
 func (p *Plan) Run(ctx context.Context, c *sftp.Client, overwrite bool, progress Progress) Result {
@@ -83,6 +72,16 @@ func (p *Plan) Run(ctx context.Context, c *sftp.Client, overwrite bool, progress
 // fileWorkers is how many files of one transfer are in flight at once.
 const fileWorkers = 32 // 100 small files at 100 ms RTT: 4 → 3.9, 8 → 6.3, 16 → 8.8, 32 → 11.7, 64 → 12.9 files/s
 
+// dirState tells the items under a folder when it is ready: done is closed
+// once the folder is made (made: by this run, so private until the end) or
+// has failed. failed and made are written before done closes and read only
+// after it.
+type dirState struct {
+	done   chan struct{}
+	failed bool
+	made   bool
+}
+
 // outcome is what became of one plan item; the run folds them in item order,
 // so results do not depend on which worker finished first.
 type outcome struct {
@@ -96,15 +95,40 @@ type outcome struct {
 }
 
 func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, progress Progress, r *Result) {
-	var made []item              // folders this run created; their final mode is set last
-	private := map[string]bool{} // their paths: 0700 until then, so nothing staged in them
-	var failedDirs []string      // folders whose mkdir failed; nothing under them is written
+	// sem bounds every in-flight worker: files, folders being made, and the
+	// final folder modes.
+	sem := make(chan struct{}, fileWorkers)
+	created := make([]bool, len(p.items)) // folders this run made; their final mode is set last
+	dirs := map[string]*dirState{}        // by path; read only by the dispatching goroutine
 	// A no-replace server would fail every conflicting upload at commit time
 	// anyway; check once so those files are never sent just to fail.
 	noReplace := p.Op == OpUpload && overwrite && !hasPosixRename(c)
 	defer func() {
-		for i := len(made) - 1; i >= 0; i-- {
-			p.setDirMode(c, made[i])
+		// Deepest first, so a restrictive mode on a folder never blocks its
+		// children; the folders of one depth are independent, so each level
+		// runs in parallel. Every worker is done by now (wg.Wait below), so
+		// no file is still being written into any of them.
+		levels := map[int][]item{}
+		deepest := 0
+		for i, it := range p.items {
+			if created[i] {
+				d := strings.Count(it.rel, "/")
+				levels[d] = append(levels[d], it)
+				deepest = max(deepest, d)
+			}
+		}
+		for d := deepest; d >= 0; d-- {
+			var lw sync.WaitGroup
+			for _, it := range levels[d] {
+				sem <- struct{}{}
+				lw.Add(1)
+				go func() {
+					defer lw.Done()
+					defer func() { <-sem }()
+					p.setDirMode(c, it)
+				}()
+			}
+			lw.Wait()
 		}
 	}()
 	// A fatal error cancels the siblings in flight through wctx.
@@ -113,37 +137,69 @@ func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, prog
 	var mu sync.Mutex // keeps progress totals in step with the callbacks
 	var total int64
 	out := make([]outcome, len(p.items))
-	sem := make(chan struct{}, fileWorkers)
 	var wg sync.WaitGroup
 	// every worker is done before the deferred folder modes run
 	defer wg.Wait()
+	// waitParent blocks until the item's folder is made or has failed, and
+	// reports the outcome that ends the item early, if any: a cancel, or a
+	// folder that could not be made.
+	waitParent := func(parent *dirState) (outcome, bool) {
+		if parent != nil {
+			select {
+			case <-parent.done:
+			case <-wctx.Done():
+			}
+		}
+		switch {
+		case wctx.Err() != nil:
+			return outcome{set: true, aborted: true}, true
+		case parent != nil && parent.failed:
+			return outcome{set: true, err: errParentMissing}, true
+		}
+		return outcome{}, false
+	}
 dispatch:
 	for i, it := range p.items {
 		if wctx.Err() != nil {
 			break
 		}
 		o := &out[i]
-		if under(it.rel, failedDirs) {
-			*o = outcome{set: true, err: errParentMissing}
-			continue
-		}
+		parent := dirs[path.Dir(it.rel)]
 		if it.dir {
-			o.set = true
+			st := &dirState{done: make(chan struct{})}
+			dirs[it.rel] = st
 			if it.exists {
+				o.set = true
+				close(st.done)
 				continue
 			}
-			if err := p.mkdir(c, it.rel); err != nil {
-				if isFatal(err) {
-					*o = outcome{set: true, err: err, fatal: true}
-					cancel()
-					break
+			select {
+			case sem <- struct{}{}:
+			case <-wctx.Done():
+				break dispatch
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				defer close(st.done)
+				if early, stop := waitParent(parent); stop {
+					*o, st.failed = early, true
+					return
 				}
-				*o = outcome{set: true, err: err}
-				failedDirs = append(failedDirs, it.rel)
-				continue
-			}
-			made = append(made, it)
-			private[it.rel] = true
+				if err := p.mkdir(c, it.rel); err != nil {
+					*o = outcome{set: true, err: err}
+					st.failed = true
+					if isFatal(err) {
+						o.fatal = true
+						cancel()
+					}
+					return
+				}
+				*o = outcome{set: true}
+				st.made = true
+				created[i] = true
+			}()
 			continue
 		}
 		if it.exists {
@@ -161,11 +217,15 @@ dispatch:
 		case <-wctx.Done():
 			break dispatch
 		}
-		inPrivate := private[path.Dir(it.rel)]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
+			if early, stop := waitParent(parent); stop {
+				*o = early
+				return
+			}
+			inPrivate := parent != nil && parent.made
 			var last int64 // this file's bytes so far; callbacks may arrive out of order
 			prog := func(n int64) {
 				mu.Lock()
