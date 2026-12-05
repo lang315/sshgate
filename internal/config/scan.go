@@ -6,6 +6,7 @@ import (
 	"io"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -112,8 +113,8 @@ func scanWindowBytes(r *Redactor, w []byte, binary bool) map[string]int {
 		if mayHaveToken(s) || strings.Contains(s, pemAnchor) {
 			c = binaryPatterns(s)
 		}
-	case mayHaveText(s):
-		_, c = RedactPatterns(s)
+	default:
+		c = scanText(s)
 	}
 	if sec > 0 {
 		if c == nil {
@@ -126,17 +127,46 @@ func scanWindowBytes(r *Redactor, w []byte, binary bool) map[string]int {
 
 const pemAnchor = "PRIVATE KEY" // every pemRe and binPemRe match holds it, case-sensitively
 
-// kwAnchors are the lower-case words of kvHead; headerRe's names all hold one
-// of them ("authorization", "x-api-key") or "cookie".
-var kwAnchors = []string{"pass", "pwd", "secret", "token", "key", "auth", "credential", "cookie"}
-
-// mayHaveText is false only when no RedactPatterns rule can match s, so
-// RedactPatterns would count nothing.
-func mayHaveText(s string) bool {
+// scanText is RedactPatterns' counts for a text window, found cheaper when it
+// can be. Every rule but PEM matches within one line (TestPatternsStayInLine),
+// so with no PEM anchor a window marks nothing exactly when its candidate lines
+// mark nothing: lines that might hold a key-value pair or header, which are
+// few, run through RedactPatterns joined, the rest are skipped. A window with a
+// hit, or an anchor this cannot narrow (PEM, token, URL password, a rune whose
+// (?i) fold is a key letter), takes the whole-window pass, so counts are exact.
+func scanText(s string) map[string]int {
 	// (?i) also folds U+017F (long s) to s and U+212A (Kelvin) to k
 	if strings.Contains(s, pemAnchor) || strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a") || mayHaveToken(s) || mayHaveURL(s) {
-		return true
+		_, c := RedactPatterns(s)
+		return c
 	}
+	cand := candidateLines(s)
+	if cand == "" {
+		return nil
+	}
+	if _, c := RedactPatterns(cand); c == nil {
+		return nil
+	}
+	_, c := RedactPatterns(s)
+	return c
+}
+
+// kwAnchors are the lower-case words of kvHead (and "cookie" for headerRe).
+var kwAnchors = []string{"pass", "pwd", "secret", "token", "key", "auth", "credential", "cookie"}
+
+// hdrAnchors: headerRe's names each hold one, case-insensitively.
+var hdrAnchors = []string{"authorization", "cookie", "x-api-key"}
+
+var clsKeyChar = class("A-Za-z0-9_.-") // kvHead's key characters
+
+// candidateLines is the lines of s, each ended by '\n', that kvRe, kvBracketRe,
+// kvArrayRe or headerRe could mark. A kv key is a whole run of key characters
+// (a match cannot start inside a run: a value ends at a space, quote or
+// backslash, none a key character), so it needs a key word, a separator
+// start after the run (an optional \ and quote, then space, tab, ':' or '='),
+// and keyKind to accept the run as the code does; headers need a name word.
+// A superset of the lines that mark, never a subset.
+func candidateLines(s string) string {
 	low := make([]byte, len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -145,15 +175,100 @@ func mayHaveText(s string) bool {
 		}
 		low[i] = c
 	}
-	for _, k := range kwAnchors {
-		if bytes.Contains(low, []byte(k)) {
-			return true
+	l := string(low)
+	var starts []int
+	flag := func(p int) { starts = append(starts, strings.LastIndexByte(s[:p], '\n')+1) }
+	for _, h := range hdrAnchors {
+		for off := 0; ; {
+			j := strings.Index(l[off:], h)
+			if j < 0 {
+				break
+			}
+			flag(off + j)
+			off += j + len(h)
 		}
 	}
-	return false
+	kinds := map[string]bool{}
+	for _, k := range kwAnchors {
+		for off := 0; ; {
+			j := strings.Index(l[off:], k)
+			if j < 0 {
+				break
+			}
+			a, b := off+j, off+j+len(k)
+			for a > 0 && clsKeyChar[s[a-1]] {
+				a--
+			}
+			for b < len(s) && clsKeyChar[s[b]] {
+				b++
+			}
+			off = b // the rest of this run is the same key
+			c := b
+			if c < len(s) && s[c] == '\\' {
+				c++
+			}
+			if c < len(s) && (s[c] == '"' || s[c] == '\'') {
+				c++
+			}
+			if c >= len(s) {
+				continue
+			}
+			explicit := s[c] == ':' || s[c] == '='
+			spaced := false // a whitespace-only separator; see spacedPair
+			if s[c] == ' ' || s[c] == '\t' {
+				d := c
+				for d < len(s) && (s[d] == ' ' || s[d] == '\t') {
+					d++
+				}
+				explicit = d < len(s) && (s[d] == ':' || s[d] == '=')
+				spaced = true
+			} else if !explicit {
+				continue
+			}
+			ok, seen := kinds[s[a:b]]
+			if !seen {
+				ok = keyKind(s[a:b]) != ""
+				kinds[s[a:b]] = ok
+			}
+			if !ok {
+				continue
+			}
+			if !explicit && spaced {
+				// spacedPair takes a "--flag value", or a password key alone on its line
+				if !strings.HasPrefix(s[a:b], "--") {
+					i := a
+					for i > 0 && strings.IndexByte(" \t\"'\\", s[i-1]) >= 0 {
+						i--
+					}
+					if keyKind(s[a:b]) != "password" || i > 0 && s[i-1] != '\n' {
+						continue
+					}
+				}
+			}
+			flag(a)
+		}
+	}
+	if len(starts) == 0 {
+		return ""
+	}
+	slices.Sort(starts)
+	var sb strings.Builder
+	for i, st := range starts {
+		if i > 0 && st == starts[i-1] {
+			continue
+		}
+		e := strings.IndexByte(s[st:], '\n')
+		if e < 0 {
+			e = len(s) - st
+		}
+		sb.WriteString(s[st : st+e])
+		sb.WriteByte('\n')
+	}
+	return sb.String()
 }
 
-// mayHaveURL: urlRe needs "://" then, after non-separators, a ':'.
+// mayHaveURL: urlRe needs "://", then after non-separators a ':', then a
+// non-empty run of non-separators ('@' is one) and the '@'.
 func mayHaveURL(s string) bool {
 	for i := 0; ; {
 		j := strings.Index(s[i:], "://")
@@ -165,7 +280,13 @@ func mayHaveURL(s string) bool {
 			i++
 		}
 		if i < len(s) && s[i] == ':' {
-			return true
+			k := i + 1
+			for k < len(s) && !strings.ContainsRune(" \t\n\f\r@/\"'", rune(s[k])) {
+				k++
+			}
+			if k > i+1 && k < len(s) && s[k] == '@' {
+				return true
+			}
 		}
 	}
 }
