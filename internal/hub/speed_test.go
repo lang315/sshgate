@@ -28,17 +28,7 @@ func TestTransferSpeed(t *testing.T) {
 	if os.Getenv("SSHGATE_BENCH") == "" {
 		t.Skip("set SSHGATE_BENCH=1 to run the transfer speed benchmark")
 	}
-	rtts := []time.Duration{0, 20 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}
-	if s := os.Getenv("SSHGATE_BENCH_RTT"); s != "" {
-		rtts = nil
-		for _, f := range strings.Split(s, ",") {
-			ms, err := strconv.Atoi(strings.TrimSpace(f))
-			if err != nil || ms < 0 {
-				t.Fatalf("SSHGATE_BENCH_RTT: bad value %q", f)
-			}
-			rtts = append(rtts, time.Duration(ms)*time.Millisecond)
-		}
-	}
+	rtts := benchRTTs(t)
 
 	// Source data, built once: root/small (100 x 4 KiB over 10 nested folders)
 	// and root/large (one 64 MiB random file).
@@ -260,6 +250,23 @@ func copyTree(t *testing.T, src, dst string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// benchRTTs reads SSHGATE_BENCH_RTT, a comma-separated list of RTTs in ms
+// (default 0,20,100,200).
+func benchRTTs(t *testing.T) []time.Duration {
+	rtts := []time.Duration{0, 20 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}
+	if s := os.Getenv("SSHGATE_BENCH_RTT"); s != "" {
+		rtts = nil
+		for _, f := range strings.Split(s, ",") {
+			ms, err := strconv.Atoi(strings.TrimSpace(f))
+			if err != nil || ms < 0 {
+				t.Fatalf("SSHGATE_BENCH_RTT: bad value %q", f)
+			}
+			rtts = append(rtts, time.Duration(ms)*time.Millisecond)
+		}
+	}
+	return rtts
 }
 
 func must(t testing.TB, err error) {
