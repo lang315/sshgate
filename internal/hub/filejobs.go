@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -73,6 +74,8 @@ type fileJob struct {
 	h          *Hub
 	door       *fileDoor
 	c          *sftp.Client
+	newSFTP    func() (*sftp.Client, error) // another channel of the same connection
+	extra      chanSet                      // the extra channels of a split file
 	ctx        context.Context
 	cancel     context.CancelFunc
 
@@ -141,6 +144,7 @@ func (j *fileJob) endIf(reason, onlyIn string) bool {
 			if c != nil {
 				c.Close()
 			}
+			j.extra.closeAll()
 		})
 	}
 	return true
@@ -210,6 +214,9 @@ func (j *fileJob) run(conflict string) error {
 	j.expire.Stop()
 	p := j.plan
 	j.mu.Unlock()
+	if j.op == files.OpUpload {
+		p.Channels = func(ctx context.Context) (*sftp.Client, error) { return j.extra.open(ctx, j.newSFTP) }
+	}
 	j.h.auditFile(broker.FileRecord{Phase: "start", Action: string(j.op), Server: j.server, Host: j.dc.Host, Port: j.dc.Port,
 		Remote: p.Remote, Local: p.Local, Conflict: conflict, Files: p.Files, Bytes: p.Bytes})
 	go func() {
@@ -245,6 +252,7 @@ func (j *fileJob) finish(r files.Result, planErr error) {
 			p.Close()
 		}
 		j.c.Close()
+		j.extra.closeAll()
 		j.h.files.remove(j)
 		j.door.mu.Lock()
 		if j.door.jobs[j.id] == j {
@@ -270,6 +278,71 @@ func (j *fileJob) finish(r files.Result, planErr error) {
 		})
 		close(j.done)
 	})
+}
+
+// chanSet is the extra SFTP channels a job opened for a split file, so that
+// the job's end can close every one, as it closes j.c. The run closes each
+// itself when its file ends; closeAll closes what is left and refuses any
+// later open.
+type chanSet struct {
+	mu     sync.Mutex
+	closed bool
+	all    map[*sftp.Client]struct{}
+}
+
+// errChannelsClosed: the job ended while a channel was being opened.
+var errChannelsClosed = errors.New("the transfer ended")
+
+// open opens a channel with newSFTP, which can block on a stalled server
+// (its own 30 s watchdog aside). It returns when ctx is done, whatever
+// newSFTP is doing; a channel that arrives after that is closed at once, and
+// so is one that arrives after closeAll.
+func (s *chanSet) open(ctx context.Context, newSFTP func() (*sftp.Client, error)) (*sftp.Client, error) {
+	type res struct {
+		c   *sftp.Client
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() { c, err := newSFTP(); ch <- res{c, err} }()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			return nil, r.err
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			r.c.Close()
+			return nil, errChannelsClosed
+		}
+		if s.all == nil {
+			s.all = map[*sftp.Client]struct{}{}
+		}
+		s.all[r.c] = struct{}{}
+		s.mu.Unlock()
+		go func() { r.c.Wait(); s.mu.Lock(); delete(s.all, r.c); s.mu.Unlock() }()
+		return r.c, nil
+	case <-ctx.Done():
+		go func() {
+			if r := <-ch; r.c != nil {
+				r.c.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
+func (s *chanSet) closeAll() {
+	s.mu.Lock()
+	s.closed = true
+	cs := make([]*sftp.Client, 0, len(s.all))
+	for c := range s.all {
+		cs = append(cs, c)
+	}
+	s.mu.Unlock()
+	for _, c := range cs {
+		c.Close()
+	}
 }
 
 // registerJobMethods adds files.plan/run/cancel/cancelAll for one door and
@@ -329,7 +402,7 @@ func registerJobMethods(s *rpc.Server, h *Hub) (closeAll func()) {
 			return nil, err
 		}
 		j.mu.Lock()
-		j.c = c
+		j.c, j.newSFTP = c, mgr.NewSFTP
 		j.mu.Unlock()
 		go j.planWalk(p.Sources, p.Dest)
 		return map[string]any{}, nil
