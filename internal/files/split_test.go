@@ -357,3 +357,23 @@ func TestSplitOneFileAtATime(t *testing.T) {
 		}
 	}
 }
+
+// A server that refuses folders gets the part file beside the destination, in
+// a folder others may write: reopening it by path on another channel could
+// follow a link swapped in, so that file is sent on the one handle.
+func TestSplitNotWhenThePartFileIsExposed(t *testing.T) {
+	defer SetSplitMinForTest(1 << 20)()
+	g := newSplitRig(t)
+	g.srv.DenySFTP("Mkdir")
+	src, want := bigSource(t, 3<<20)
+	p := splitPlan(t, g, src, true)
+	if r := p.Run(context.Background(), g.c, false, nil); r.Copied != 1 || r.Errors.Count != 0 || r.Fatal != nil {
+		t.Fatalf("%+v", r)
+	}
+	if got, _ := os.ReadFile(filepath.Join(g.root, "home", "big.bin")); !bytes.Equal(got, want) {
+		t.Fatal("content differs")
+	}
+	if n := g.asked.Load(); n != 0 {
+		t.Fatalf("asked for %d extra channels with the part file exposed", n)
+	}
+}
