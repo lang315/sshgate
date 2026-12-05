@@ -1,0 +1,191 @@
+package hub
+
+import (
+	"bytes"
+	"crypto/rand"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/lang315/sshgate/internal/config"
+)
+
+// TestOpenSSHSpeed: one large file uploaded by an app job (files.plan and
+// files.run) to the system OpenSSH, behind the latency relay. Opt-in:
+// SSHGATE_BENCH_OPENSSH=1; SSHGATE_BENCH_RTT as in TestTransferSpeed.
+// SSHGATE_BENCH_OPENSSH_N is a comma-separated list of channel counts (default
+// "0": the shipped constants; 1 sends the file whole, as before the split existed);
+// SSHGATE_BENCH_OPENSSH_MIB the file's size (default 64); SSHGATE_BENCH_OPENSSH_RUNS
+// the runs per cell (default 1). Each run prints one RESULT line.
+func TestOpenSSHSpeed(t *testing.T) {
+	if os.Getenv("SSHGATE_BENCH_OPENSSH") == "" {
+		t.Skip("set SSHGATE_BENCH_OPENSSH=1 to run the OpenSSH large-file benchmark")
+	}
+	rtts := []time.Duration{0, 20 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}
+	if s := os.Getenv("SSHGATE_BENCH_RTT"); s != "" {
+		rtts = nil
+		for _, f := range strings.Split(s, ",") {
+			ms, err := strconv.Atoi(strings.TrimSpace(f))
+			if err != nil || ms < 0 {
+				t.Fatalf("SSHGATE_BENCH_RTT: bad value %q", f)
+			}
+			rtts = append(rtts, time.Duration(ms)*time.Millisecond)
+		}
+	}
+	sftpServer := ""
+	for _, p := range []string{"/usr/libexec/sftp-server", "/usr/lib/openssh/sftp-server", "/usr/libexec/openssh/sftp-server"} {
+		if _, err := os.Stat(p); err == nil {
+			sftpServer = p
+			break
+		}
+	}
+	for _, p := range []string{"/usr/sbin/sshd", "/usr/bin/ssh-keygen"} {
+		if _, err := os.Stat(p); err != nil {
+			t.Skip("no", p)
+		}
+	}
+	if sftpServer == "" {
+		t.Skip("no sftp-server")
+	}
+	me, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Private sshd on loopback; nothing of the user's real config is read.
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	hostKey, clientKey := filepath.Join(dir, "host"), filepath.Join(dir, "client")
+	for _, k := range []string{hostKey, clientKey} {
+		if out, err := exec.Command("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", k).CombinedOutput(); err != nil {
+			t.Fatalf("ssh-keygen: %v\n%s", err, out)
+		}
+	}
+	ak := filepath.Join(dir, "authorized_keys")
+	pub, _ := os.ReadFile(clientKey + ".pub")
+	os.WriteFile(ak, pub, 0o600)
+	hpub, _ := os.ReadFile(hostKey + ".pub")
+	hk, _, _, _, err := ssh.ParseAuthorizedKey(hpub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := ssh.FingerprintSHA256(hk)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+	ln.Close()
+	conf := filepath.Join(dir, "sshd_config")
+	os.WriteFile(conf, []byte(strings.Join([]string{
+		"Port " + port, "ListenAddress 127.0.0.1", "HostKey " + hostKey, "PidFile " + filepath.Join(dir, "sshd.pid"),
+		"AuthorizedKeysFile " + ak, "PasswordAuthentication no", "KbdInteractiveAuthentication no", "UsePAM no",
+		"Subsystem sftp " + sftpServer, "StrictModes no", "",
+	}, "\n")), 0o600)
+	var sshdLog bytes.Buffer
+	d := exec.Command("/usr/sbin/sshd", "-D", "-e", "-f", conf)
+	d.Stderr = &sshdLog
+	if err := d.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Process.Kill(); d.Wait() })
+	for i := 0; ; i++ {
+		c, err := net.Dial("tcp", "127.0.0.1:"+port)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if i > 100 {
+			t.Fatalf("sshd did not start: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	sshdPort, _ := strconv.Atoi(port)
+	t.Logf("sshd: /usr/sbin/sshd -D -e -f %s (port %d, MaxSessions default)", conf, sshdPort)
+
+	sizeMiB := envInt(t, "SSHGATE_BENCH_OPENSSH_MIB", 64)
+	runs := envInt(t, "SSHGATE_BENCH_OPENSSH_RUNS", 1)
+	var ns []int
+	nenv := os.Getenv("SSHGATE_BENCH_OPENSSH_N")
+	if nenv == "" {
+		nenv = "0"
+	}
+	for _, f := range strings.Split(nenv, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(f))
+		if err != nil || n < 0 {
+			t.Fatalf("SSHGATE_BENCH_OPENSSH_N: bad value %q", f)
+		}
+		ns = append(ns, n)
+	}
+	size := sizeMiB << 20
+	srcRoot, _ := filepath.EvalSymlinks(t.TempDir())
+	srcFile := filepath.Join(srcRoot, "large", "big.bin")
+	os.MkdirAll(filepath.Dir(srcFile), 0o755)
+	big := make([]byte, size)
+	rand.Read(big)
+	os.WriteFile(srcFile, big, 0o644)
+
+	for _, rtt := range rtts {
+		relay := latencyRelay(t, "127.0.0.1:"+port, rtt)
+		ceiling := 2.0 / maxf(rtt.Seconds(), 1e-9) // MiB/s: one 2 MiB window per RTT
+		cl := "inf"
+		if rtt > 0 {
+			cl = fmt.Sprintf("%.1f", ceiling)
+		}
+		for _, n := range ns {
+			for run := 1; run <= runs; run++ {
+				t.Run(fmt.Sprintf("job/upload/%dms/N%d/run%d", rtt.Milliseconds(), n, run), func(t *testing.T) {
+					setSplit(t, size, n)
+					fx, _ := aiFiles(t)
+					if err := config.Update(fx.store, fx.h.deps.MasterKey, func(f *config.File) error {
+						s := &f.Servers[0]
+						s.Host, s.Port, s.User, s.Auth = "127.0.0.1", relay, me.Username, "key"
+						s.KeyPath, s.HostKey, s.HostKeyAlgo = clientKey, fp, "ssh-ed25519"
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if err := fx.h.Reload(); err != nil {
+						t.Fatal(err)
+					}
+					rdir := filepath.Join(dir, fmt.Sprintf("job-%d-%d-%d", rtt.Milliseconds(), n, run))
+					os.MkdirAll(rdir, 0o755)
+					ph := jobRun(t, fx, "u1", map[string]any{"server": "fs", "op": "upload", "sources": []string{filepath.Dir(srcFile)}, "dest": rdir})()
+					got, err := os.ReadFile(filepath.Join(rdir, "large", "big.bin"))
+					if err != nil || !bytes.Equal(got, big) {
+						t.Fatalf("result differs: %v", err)
+					}
+					secs := ph.run.Seconds() // run only: the plan is a different cost
+					t.Logf("RESULT path=job dir=upload rtt=%dms mib=%d channels=%d run=%d secs=%.2f MiB/s=%.2f ceiling(2MiB/RTT, per channel)=%s", rtt.Milliseconds(), sizeMiB, n, run, secs, float64(sizeMiB)/secs, cl)
+				})
+			}
+		}
+	}
+}
+
+func envInt(t *testing.T, name string, def int) int {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		t.Fatalf("%s: bad value %q", name, v)
+	}
+	return n
+}
+
+func maxf(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
