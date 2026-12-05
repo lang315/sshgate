@@ -190,9 +190,16 @@ dispatch:
 				if err := p.mkdir(c, it.rel); err != nil {
 					*o = outcome{set: true, err: err}
 					st.failed = true
-					if isFatal(err) {
+					// as for files: a mkdir the cancel's force-close cut short is
+					// aborted, not a lost connection
+					switch {
+					case ctx.Err() != nil:
+						o.aborted = true
+					case isFatal(err):
 						o.fatal = true
 						cancel()
+					case wctx.Err() != nil:
+						o.aborted = true
 					}
 					return
 				}
