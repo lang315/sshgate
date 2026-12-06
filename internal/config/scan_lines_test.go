@@ -50,11 +50,6 @@ func TestPatternsStayInLine(t *testing.T) {
 	}
 }
 
-// anchored: scanText sends such a window through the whole-window pass.
-func anchored(s string) bool {
-	return strings.Contains(s, pemAnchor) || strings.Contains(s, "ſ") || strings.Contains(s, "K") || mayHaveToken(s) || mayHaveURL(s)
-}
-
 // checkLines: on a window with no anchor, the candidate lines mark exactly when the window does.
 func checkLines(t *testing.T, s string) {
 	t.Helper()

@@ -127,6 +127,12 @@ func scanWindowBytes(r *Redactor, w []byte, binary bool) map[string]int {
 
 const pemAnchor = "PRIVATE KEY" // every pemRe and binPemRe match holds it, case-sensitively
 
+// anchored: scanText sends such a window through the whole-window pass.
+func anchored(s string) bool {
+	// (?i) also folds U+017F (long s) to s and U+212A (Kelvin) to k
+	return strings.Contains(s, pemAnchor) || strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a") || mayHaveToken(s) || mayHaveURL(s)
+}
+
 // scanText is RedactPatterns' counts for a text window, found cheaper when it
 // can be. Every rule but PEM matches within one line (TestPatternsStayInLine),
 // so with no PEM anchor a window marks nothing exactly when its candidate lines
@@ -135,8 +141,7 @@ const pemAnchor = "PRIVATE KEY" // every pemRe and binPemRe match holds it, case
 // hit, or an anchor this cannot narrow (PEM, token, URL password, a rune whose
 // (?i) fold is a key letter), takes the whole-window pass, so counts are exact.
 func scanText(s string) map[string]int {
-	// (?i) also folds U+017F (long s) to s and U+212A (Kelvin) to k
-	if strings.Contains(s, pemAnchor) || strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a") || mayHaveToken(s) || mayHaveURL(s) {
+	if anchored(s) {
 		_, c := RedactPatterns(s)
 		return c
 	}
@@ -189,7 +194,7 @@ func candidateLines(s string) string {
 			off += j + len(h)
 		}
 	}
-	kinds := map[string]bool{}
+	kindOf := map[string]string{} // keyKind of each key run seen
 	for _, k := range kwAnchors {
 		for off := 0; ; {
 			j := strings.Index(l[off:], k)
@@ -226,12 +231,12 @@ func candidateLines(s string) string {
 			} else if !explicit {
 				continue
 			}
-			ok, seen := kinds[s[a:b]]
+			kind, seen := kindOf[s[a:b]]
 			if !seen {
-				ok = keyKind(s[a:b]) != ""
-				kinds[s[a:b]] = ok
+				kind = keyKind(s[a:b])
+				kindOf[s[a:b]] = kind
 			}
-			if !ok {
+			if kind == "" {
 				continue
 			}
 			if !explicit && spaced {
@@ -241,7 +246,7 @@ func candidateLines(s string) string {
 					for i > 0 && strings.IndexByte(" \t\"'\\", s[i-1]) >= 0 {
 						i--
 					}
-					if keyKind(s[a:b]) != "password" || i > 0 && s[i-1] != '\n' {
+					if kind != "password" || i > 0 && s[i-1] != '\n' {
 						continue
 					}
 				}
