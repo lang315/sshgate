@@ -24,9 +24,8 @@ var extraRunes = []rune{'\u017f', '\u212a', 'é', '中'}
 func memberVariants(in func(rune) bool) variants {
 	v := variants{}
 	for c := rune(0); c < 128; c++ {
-		// every symbol and control rune, but of a run of letters or digits only its ends
-		alnum := '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
-		if in(c) && (!alnum || !in(c-1) || !in(c+1)) {
+		// every ASCII member: a table that leaves a gap inside a run must show
+		if in(c) {
 			v.all = append(v.all, string(c))
 		}
 	}
@@ -50,7 +49,7 @@ func memberVariants(in func(rune) bool) variants {
 
 // regexVariants returns strings built from expr that a behavioural test runs
 // through the scan: from a base instance, one position at a time takes every
-// ASCII member of its class but the inside of letter and digit runs (plus extraRunes), every alternative, each
+// ASCII member of its class (plus extraRunes), every alternative, each
 // (?i) literal in upper, lower and every fold of one rune, and a repeat's
 // operand zero, min-1, min and min+1 times, so a prefilter that drops one
 // shape the pattern accepts shows up as a count that differs from the full
