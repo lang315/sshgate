@@ -397,6 +397,7 @@ func TestSplitNotWhenThePartFileIsExposed(t *testing.T) {
 
 // A source that grows while it is sent must not be committed cut short.
 func TestSplitSourceGrowingFailsTheFile(t *testing.T) {
+	needSplit(t)
 	defer SetSplitMinForTest(1 << 20)()
 	g := newSplitRig(t)
 	src, _ := bigSource(t, 2<<20)
