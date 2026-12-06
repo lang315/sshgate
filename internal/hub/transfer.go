@@ -317,7 +317,7 @@ func (h *Hub) runTransfer(ctx context.Context, r TransferRequest, dc sshx.DialCo
 		h.auditFile(base)
 		return TransferResponse{}, aiErr
 	}
-	// In the job set before NewSFTP (which can block on a stalled server), as
+	// In the job set before NewSFTPOn (which can block on a stalled server), as
 	// a UI job is: a server change during setup must end this transfer too.
 	// end only cancels ctx, so it is safe before the client exists.
 	t := &aiTransfer{server: r.Server, cancel: cancel}
