@@ -40,6 +40,7 @@ type Server struct {
 	sftpHostile        []string       // names listed in /hostile (see sftp.go)
 	sftpStall          bool           // accept the subsystem request but never serve it
 	sftpOpens          int            // sftp subsystem requests so far
+	sftpStats          int            // SFTP stat and fstat requests so far
 	sftpLive           int            // accepted sftp channels (served or stalled) not yet closed
 	conns              int            // SSH connections that finished the handshake
 	sftpRefuseFrom     int            // 0: off; else requests numbered above sftpRefuseFrom-1 are refused
@@ -211,6 +212,9 @@ func (s *Server) StallSFTPAfter(k int) {
 
 // SFTPOpens is how many sftp subsystem requests the server has seen.
 func (s *Server) SFTPOpens() int { s.mu.Lock(); defer s.mu.Unlock(); return s.sftpOpens }
+
+// SFTPStats is how many SFTP stat and fstat requests the server has served.
+func (s *Server) SFTPStats() int { s.mu.Lock(); defer s.mu.Unlock(); return s.sftpStats }
 
 // SFTPLive is how many accepted sftp channels, served or stalled, are not
 // closed yet.
