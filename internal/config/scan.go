@@ -16,8 +16,10 @@ const (
 
 // ScanSecrets reports the redaction hits in rd: vault secrets (kind
 // "secret") and RedactPatterns kinds. It reads windows of scanWindow bytes,
-// each prefixed by the previous window's last scanOverlap bytes, and stops at
-// the first window with a hit; the counts are that window's, a lower bound.
+// each prefixed by the previous window's last scanOverlap bytes, and answers
+// with the first window in file order that has a hit; the counts are that
+// window's, a lower bound. Up to scanWorkers()+1 windows are scanned at once
+// (the one awaited and scanWorkers() queued behind it), one more is read.
 // nil: nothing matched.
 //
 // A window whose newly read bytes hold a NUL is binary: the key-value, header
@@ -88,7 +90,7 @@ func scanSecrets(r *Redactor, rd io.Reader, window, overlap int) (map[string]int
 		<-done // nothing reads rd after we return
 	}()
 	for ch := range out {
-		if res := <-ch; len(res.c) > 0 || res.end { // as before: an empty map is no hit, so the scan goes on
+		if res := <-ch; len(res.c) > 0 || res.end { // an empty map is no hit (a window the prefilters or the patterns found clean), so the scan goes on
 			return res.c, res.err
 		}
 	}
