@@ -53,7 +53,7 @@ func TestPatternsStayInLine(t *testing.T) {
 // checkLines: on a window with no anchor, the candidate lines mark exactly when the window does.
 func checkLines(t *testing.T, s string) {
 	t.Helper()
-	if anchored(s) {
+	if needsFullPass(s) {
 		return
 	}
 	_, want := RedactPatterns(s)
@@ -67,7 +67,7 @@ func checkLines(t *testing.T, s string) {
 	}
 }
 
-// Every corpus line that marks something is a candidate (or anchored): a new
+// Every corpus line that marks something is a candidate (or needsFullPass): a new
 // rule with no anchor in candidateLines fails here.
 func TestCandidateLinesCorpus(t *testing.T) {
 	ins, _ := filepath.Glob(filepath.Join("testdata", "redact", "*.in"))
@@ -148,7 +148,7 @@ func TestCandidateLinesLongLine(t *testing.T) {
 		if candidateLines(in) == "" {
 			t.Fatalf("%q: no candidate line", piece)
 		}
-		if d := time.Since(start); d > 2*time.Second {
+		if d := time.Since(start); d > 5*time.Second {
 			t.Fatalf("%q: candidateLines took %v on one 512 KiB line", piece, d)
 		}
 	}

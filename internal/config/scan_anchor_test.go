@@ -83,9 +83,7 @@ func regexInstances(t *testing.T, expr string) []string {
 	return out
 }
 
-// The hand-copied prefilter vocabulary must keep up with the patterns: a
-// prefix, header name, key word or PEM text added there without its anchor
-// here fails.
+// A prefix added to tokenRe without its tokenAnchors entry fails.
 func TestTokenAnchorsTrackTokenRe(t *testing.T) {
 	for _, in := range regexInstances(t, tokenRe.String()) {
 		if !mayHaveToken(in) {
@@ -117,7 +115,7 @@ func TestLineAnchorsTrackKvHeadAndHeaderRe(t *testing.T) {
 }
 
 // clsKeyChar is a hand copy of kvHead's key character class, [a-z0-9_.-] under
-// (?i), for the bytes below 0x80 (anchored sends the folds above to the full pass).
+// (?i), for the bytes below 0x80 (needsFullPass sends the folds above to the full pass).
 func TestKeyCharTracksKvHead(t *testing.T) {
 	p, err := syntax.Parse(kvHead, syntax.Perl)
 	if err != nil {
@@ -148,6 +146,7 @@ func TestKeyCharTracksKvHead(t *testing.T) {
 	}
 }
 
+// Every PEM regexp match holds pemAnchor, which gates the full pass.
 func TestPemAnchorTracksPemRegexps(t *testing.T) {
 	for _, re := range []*regexp.Regexp{pemRe, orphanEndRe, binPemRe} {
 		for _, in := range regexInstances(t, re.String()) {
@@ -158,6 +157,7 @@ func TestPemAnchorTracksPemRegexps(t *testing.T) {
 	}
 }
 
+// A shape urlRe accepts that mayHaveURL rejects fails.
 func TestMayHaveURLTracksUrlRe(t *testing.T) {
 	for _, in := range regexInstances(t, urlRe.String()) {
 		if !mayHaveURL(in) {
