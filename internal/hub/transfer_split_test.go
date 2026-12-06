@@ -65,6 +65,7 @@ func upReq(proj string) TransferRequest {
 const aiOpensWhole = 4 // the transfer's own channel and 3 extras
 
 func TestTransferSplitUpload(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	for _, mode := range []string{"approved", "auto"} {
 		t.Run(mode, func(t *testing.T) {
@@ -224,6 +225,7 @@ func waitNoLive(t *testing.T, fx filesFixture, since time.Time, within time.Dura
 
 // A server save mid-transfer ends it with ErrServerChanged and closes every channel.
 func TestTransferSplitEndedByServerSaveClosesEveryChannel(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	for _, mode := range []string{"approved", "auto"} {
 		t.Run(mode, func(t *testing.T) {
@@ -266,6 +268,7 @@ func TestTransferSplitEndedByServerSaveClosesEveryChannel(t *testing.T) {
 // The timeout and a cancel end the transfer and close every channel, including an
 // extra open the server never answers and a transfer channel stuck mid-write.
 func TestTransferSplitTimeoutAndCancelCloseEveryChannel(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	for _, how := range []string{"timeout", "cancel"} {
 		for _, stall := range []bool{false, true} {
@@ -321,6 +324,7 @@ func TestTransferSplitTimeoutAndCancelCloseEveryChannel(t *testing.T) {
 // The real AI path: an upload on the MCP door, then a cancel notification for its
 // requestId, ends the transfer and closes every split channel.
 func TestMCPDoorCancelEndsSplitUpload(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	for _, stall := range []bool{false, true} {
 		name := "open"
