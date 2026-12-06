@@ -127,8 +127,8 @@ func scanWindowBytes(r *Redactor, w []byte, binary bool) map[string]int {
 
 const pemAnchor = "PRIVATE KEY" // every pemRe and binPemRe match holds it, case-sensitively
 
-// anchored: scanText sends such a window through the whole-window pass.
-func anchored(s string) bool {
+// needsFullPass: scanText sends such a window through the whole-window pass.
+func needsFullPass(s string) bool {
 	// (?i) also folds U+017F (long s) to s and U+212A (Kelvin) to k
 	return strings.Contains(s, pemAnchor) || strings.Contains(s, "\u017f") || strings.Contains(s, "\u212a") || mayHaveToken(s) || mayHaveURL(s)
 }
@@ -141,7 +141,7 @@ func anchored(s string) bool {
 // hit, or an anchor this cannot narrow (PEM, token, URL password, a rune whose
 // (?i) fold is a key letter), takes the whole-window pass, so counts are exact.
 func scanText(s string) map[string]int {
-	if anchored(s) {
+	if needsFullPass(s) {
 		_, c := RedactPatterns(s)
 		return c
 	}
@@ -173,7 +173,7 @@ var clsKeyChar = class("A-Za-z0-9_.-") // kvHead's key characters
 // and keyKind to accept the run as the code does; headers need a name word.
 // A superset of the lines that mark, never a subset.
 func candidateLines(s string) string {
-	low := make([]byte, len(s))
+	low := make([]byte, len(s)) // by hand: strings.ToLower turns invalid UTF-8 into U+FFFD and shifts byte offsets
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if 'A' <= c && c <= 'Z' {

@@ -257,4 +257,20 @@ func TestScanMatchesOracleOnPatternVariants(t *testing.T) {
 		t.Errorf("only %d of %d key+value strings count: the values do not pair", counted, paired)
 	}
 	t.Logf("kv pairing: %d of %d count", counted, paired)
+	// keyKind decides which keys count, which no pattern shows: its own words
+	// (the key word of kvHead may be only the last of them: "api_key").
+	var keys []string
+	for _, w := range []string{"pass", "password", "passwd", "passphrase", "pwd", "secret", "token", "auth", "apikey", "credential", "credentials", "authorization"} {
+		keys = append(keys, w, "my_"+w, "X-"+w)
+	}
+	for _, w := range []string{"api", "access", "private", "secret", "app", "encryption", "signing", "master", "session", "hmac"} {
+		keys = append(keys, w+"_key", w+"-key", w+".KEY")
+	}
+	for _, k := range keys {
+		for _, f := range []string{"%s=abc12345", "%s: abc12345", `"%s": "abc12345"`, "--%s abc12345", "%s\n", "%s abc12345"} {
+			in := strings.ReplaceAll(f, "%s", k)
+			check(in)
+			check("\n x " + in + "\n y")
+		}
+	}
 }
