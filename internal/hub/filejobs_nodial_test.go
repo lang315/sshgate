@@ -12,6 +12,7 @@ import (
 // Once that connection is gone the open fails; it never redials (which would
 // also leak a connection nothing closes).
 func TestJobSplitExtraOpenNeverRedials(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	fx := filesHub(t)
 	src, _ := splitSource(t, 3<<20)

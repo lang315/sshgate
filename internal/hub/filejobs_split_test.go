@@ -106,7 +106,18 @@ func wantFileAudit(t *testing.T, fx filesFixture, jobs int) []map[string]any {
 	return ends
 }
 
+// needSplit skips a test that needs an upload to split: files.safeRealDir
+// refuses folders Go reports as 0777 on Windows, so the in-process server never
+// gets a split there (the one-channel fallback is the right behaviour).
+func needSplit(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("no POSIX modes: the upload does not split")
+	}
+}
+
 func TestJobSplitUploadRoundTrip(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	old := progressEvery
 	progressEvery = 0
@@ -180,6 +191,7 @@ func TestJobSplitServerRefusesExtraChannels(t *testing.T) {
 
 // A range that fails fails the file and leaves no part file, staging folder or destination.
 func TestJobSplitFailedRangeLeavesNothing(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	fx := filesHub(t)
 	src, _ := splitSource(t, 3<<20)
@@ -205,6 +217,7 @@ func TestJobSplitFailedRangeLeavesNothing(t *testing.T) {
 // Cancel ends within the grace period although an extra open never answers and the
 // transfer's own channel is stalled mid-write.
 func TestJobSplitCancelWhileAnExtraOpenIsStalled(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	fx := filesHub(t)
 	src, _ := splitSource(t, 3<<20)
@@ -249,6 +262,7 @@ func TestJobSplitCancelWhileAnExtraOpenIsStalled(t *testing.T) {
 
 // A server save mid-transfer ends it with "server changed", and every extra channel is closed.
 func TestJobSplitEndedByServerSaveClosesEveryChannel(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	fx := filesHub(t)
 	src, _ := splitSource(t, 3<<20)
@@ -282,6 +296,7 @@ func TestJobSplitEndedByServerSaveClosesEveryChannel(t *testing.T) {
 // Transfers on one connection share its 3 extra channels, so terminals keep a
 // session; a transfer that finds none free runs on its own channel.
 func TestJobSplitExtrasAreSharedPerConnection(t *testing.T) {
+	needSplit(t)
 	defer files.SetSplitMinForTest(1 << 20)()
 	fx := filesHub(t)
 	src1, want1 := splitSource(t, 3<<20+7)
