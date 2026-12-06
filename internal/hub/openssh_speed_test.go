@@ -188,5 +188,11 @@ func setSplit(t *testing.T, size, n int) {
 		t.Cleanup(files.SetSplitForTest(1<<62, 4))
 	default:
 		t.Cleanup(files.SetSplitForTest(int64(size), n))
+		// the per-connection budget would otherwise cap n at 4
+		extraMu.Lock()
+		was := maxExtraChannels
+		maxExtraChannels = n - 1
+		extraMu.Unlock()
+		t.Cleanup(func() { extraMu.Lock(); maxExtraChannels = was; extraMu.Unlock() })
 	}
 }

@@ -296,12 +296,12 @@ type sftpSet struct {
 
 // maxExtraChannels is files' splitWorkers - 1, but for all transfers on one
 // connection together: OpenSSH allows 10 sessions (MaxSessions) and terminals
-// need some. extraUsed counts the extras each connection holds.
-const maxExtraChannels = 3
-
+// need some. extraUsed counts the extras each connection holds. A var under
+// extraMu only so the OpenSSH benchmark can sweep more channels.
 var (
-	extraMu   sync.Mutex
-	extraUsed = map[*ssh.Client]int{}
+	extraMu          sync.Mutex
+	maxExtraChannels = 3
+	extraUsed        = map[*ssh.Client]int{}
 )
 
 // errNoExtraSession: the connection's extra channels are all in use; the split uses fewer.
