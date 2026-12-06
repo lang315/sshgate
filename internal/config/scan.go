@@ -20,6 +20,8 @@ const (
 // with the first window in file order that has a hit; the counts are that
 // window's, a lower bound. Up to scanWorkers()+1 windows are scanned at once
 // (the one awaited and scanWorkers() queued behind it), one more is read.
+// Scans of windows already queued behind the first hit keep running in their
+// goroutines until done; the result is unchanged.
 // nil: nothing matched.
 //
 // A window whose newly read bytes hold a NUL is binary: the key-value, header
