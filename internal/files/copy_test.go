@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -790,15 +791,21 @@ func TestUploadFailedFolderFailsEverythingBeneathIt(t *testing.T) {
 		if r.Copied != 2 || r.Errors.Count != 6 || r.Fatal != nil {
 			t.Fatalf("%+v", r)
 		}
-		for _, e := range r.Errors.List { // the server's message names the destination
+		// Sibling order follows the directory listing, which is no promise: the
+		// folder's own error comes first, the rest are compared by path.
+		errs := append([]string(nil), r.Errors.List...)
+		sort.SliceStable(errs[1:], func(a, b int) bool {
+			return strings.SplitN(errs[1+a], ": ", 2)[0] < strings.SplitN(errs[1+b], ": ", 2)[0]
+		})
+		for _, e := range errs { // the server's message names the destination
 			lists[i] = append(lists[i], strings.ReplaceAll(e, dest[1:], "DEST"))
 		}
 		for j, name := range []string{"bad", "bad/f", "bad/sub", "bad/sub/deeper", "bad/sub/deeper/f", "bad/sub/f"} {
-			if !strings.HasPrefix(r.Errors.List[j], name+": ") {
-				t.Fatalf("error %d is %q, want one for %s", j, r.Errors.List[j], name)
+			if !strings.HasPrefix(errs[j], name+": ") {
+				t.Fatalf("error %d is %q, want one for %s", j, errs[j], name)
 			}
-			if j > 0 && !strings.Contains(r.Errors.List[j], "could not be created") {
-				t.Fatalf("error %d is %q, want the parent error", j, r.Errors.List[j])
+			if j > 0 && !strings.Contains(errs[j], "could not be created") {
+				t.Fatalf("error %d is %q, want the parent error", j, errs[j])
 			}
 		}
 		for _, f := range []string{"a/f1", "c/f"} {
