@@ -474,17 +474,7 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 	if err != nil || !st.Mode().IsRegular() || !os.SameFile(lfi, st) {
 		return 0, errNotRegular
 	}
-	// A big file waits here for the transfer's split slot (a pool slot is
-	// held meanwhile); the part file does not exist yet.
-	splitting := p.Channels != nil && st.Size() >= splitMinSize.Load()
-	if splitting {
-		select {
-		case split <- struct{}{}:
-			defer func() { <-split }()
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		}
-	}
+	splitting := p.Channels != nil && st.Size() >= splitMinSize.Load() && (p.Extras == nil || p.Extras() >= 1)
 	// pkg/sftp v1.13.11 has no create-with-attributes open: the server creates
 	// the part file at its own default mode, and a chmod cannot revoke an fd
 	// another user opens before it. So the part file is created only inside
@@ -533,6 +523,18 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 		}
 	}
 	if splitPart != "" {
+		// The next file that splits waits for the transfer's one split slot
+		// (a pool slot is held meanwhile); a file that does not split never does.
+		select {
+		case split <- struct{}{}:
+			defer func() { <-split }()
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
+		// cancelled while waiting for the split slot
+	} else if splitPart != "" {
 		sent, err = p.putRanges(ctx, dst, splitPart, src, st.Size(), prog)
 		// The ranges stop at the size seen at the start; a source that has
 		// grown since would be committed without its tail.

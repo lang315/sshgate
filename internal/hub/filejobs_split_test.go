@@ -54,6 +54,58 @@ func jobExtras(t *testing.T, fx filesFixture, id string, n int) []io.Closer {
 	return got
 }
 
+// extrasHeld reports whether any connection still holds extra-channel budget.
+func extrasHeld() bool {
+	extraMu.Lock()
+	defer extraMu.Unlock()
+	return len(extraUsed) != 0
+}
+
+// wantFileAudit checks that the file records are exactly one start and one end
+// per job, in the usual shape, and returns the end records.
+func wantFileAudit(t *testing.T, fx filesFixture, jobs int) []map[string]any {
+	t.Helper()
+	var recs []map[string]any
+	if !waitFor(t, "the end audit records", func() bool {
+		_, all := readAudit(t, fx.store)
+		recs = recs[:0]
+		for _, r := range all {
+			if r["kind"] == "file" {
+				recs = append(recs, r)
+			}
+		}
+		return len(recs) >= 2*jobs
+	}) {
+		t.FailNow()
+	}
+	var ends []map[string]any
+	starts := 0
+	for _, r := range recs {
+		if r["action"] != "upload" || r["server"] != "fs" {
+			t.Fatalf("unexpected file record %v", r)
+		}
+		for k := range r {
+			switch k {
+			case "time", "kind", "phase", "action", "server", "host", "port", "remote", "local", "conflict", "files", "bytes", "skipped", "errorCount", "cancelled", "reason", "copied", "seq":
+			default:
+				t.Fatalf("new audit field %q in %v", k, r)
+			}
+		}
+		switch r["phase"] {
+		case "start":
+			starts++
+		case "end":
+			ends = append(ends, r)
+		default:
+			t.Fatalf("phase %v", r["phase"])
+		}
+	}
+	if starts != jobs || len(ends) != jobs {
+		t.Fatalf("%d start and %d end records for %d jobs", starts, len(ends), jobs)
+	}
+	return ends
+}
+
 func TestJobSplitUploadRoundTrip(t *testing.T) {
 	defer files.SetSplitMinForTest(1 << 20)()
 	old := progressEvery
@@ -184,6 +236,12 @@ func TestJobSplitCancelWhileAnExtraOpenIsStalled(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	if !waitFor(t, "the stalled extras' budget to be returned", func() bool { return !extrasHeld() }) {
+		t.Fatal("extraUsed still has an entry after the cancel")
+	}
+	if e := wantFileAudit(t, fx, 1)[0]; e["cancelled"] != true {
+		t.Fatalf("end record %v", e)
+	}
 	if ents, _ := os.ReadDir(filepath.Join(fx.root, "home")); len(ents) != 0 {
 		t.Logf("left in home (the stalled server could not be asked to remove them): %v", ents)
 	}
@@ -272,4 +330,52 @@ func TestJobSplitExtrasAreSharedPerConnection(t *testing.T) {
 		}
 	}
 	noPartFiles(t, filepath.Join(fx.root, "home"))
+	if !waitFor(t, "the connection's extra budget to be returned", func() bool { return !extrasHeld() }) {
+		t.Fatal("extraUsed still has an entry after both jobs ended")
+	}
+	for _, e := range wantFileAudit(t, fx, 2) {
+		if e["errorCount"] != nil || e["cancelled"] != nil {
+			t.Fatalf("end record %v", e)
+		}
+	}
+	// the returned budget is whole again: a later split gets all 3
+	src3, _ := splitSource(t, 3<<20+13)
+	plan(t, fx, map[string]any{"id": "m3", "server": "fs", "op": "upload", "sources": []string{src3}, "dest": "/home"})
+	gate3 := make(chan struct{})
+	fx.srv.GateSFTP(gate3)
+	if err := fx.c.Call(context.Background(), "files.run", map[string]any{"id": "m3", "conflict": "overwrite"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	jobExtras(t, fx, "m3", 3)
+	close(gate3)
+	waitNote(t, fx.notes, "files.done", "m3")
+}
+
+// With no extra channel free a large file takes the unsplit path: it opens no
+// session beyond its own, and the content is right.
+func TestJobSplitWithNoBudgetStaysOnOne(t *testing.T) {
+	defer files.SetSplitMinForTest(1 << 20)()
+	extraMu.Lock()
+	old := maxExtraChannels
+	maxExtraChannels = 0
+	extraMu.Unlock()
+	defer func() { extraMu.Lock(); maxExtraChannels = old; extraMu.Unlock() }()
+	fx := filesHub(t)
+	src, want := splitSource(t, 3<<20+5)
+	plan(t, fx, map[string]any{"id": "z1", "server": "fs", "op": "upload", "sources": []string{src}, "dest": "/home"})
+	base := fx.srv.SFTPOpens()
+	if err := fx.c.Call(context.Background(), "files.run", map[string]any{"id": "z1", "conflict": "skip"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d := waitNote(t, fx.notes, "files.done", "z1")
+	if d["copied"] != float64(1) || d["errorCount"] != float64(0) {
+		t.Fatalf("done %v", d)
+	}
+	if n := fx.srv.SFTPOpens() - base; n != 0 {
+		t.Fatalf("%d extra sftp sessions opened with no budget", n)
+	}
+	if got, _ := os.ReadFile(filepath.Join(fx.root, "home", "big.bin")); !bytes.Equal(got, want) {
+		t.Fatal("content differs")
+	}
+	wantFileAudit(t, fx, 1)
 }

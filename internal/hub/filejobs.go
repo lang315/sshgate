@@ -218,6 +218,7 @@ func (j *fileJob) run(conflict string) error {
 	j.mu.Unlock()
 	if j.op == files.OpUpload {
 		p.Channels = func(ctx context.Context) (*sftp.Client, error) { return j.extra.open(ctx, j.conn) }
+		p.Extras = func() int { return freeExtras(j.conn) }
 	}
 	j.h.auditFile(broker.FileRecord{Phase: "start", Action: string(j.op), Server: j.server, Host: j.dc.Host, Port: j.dc.Port,
 		Remote: p.Remote, Local: p.Local, Conflict: conflict, Files: p.Files, Bytes: p.Bytes})
@@ -294,7 +295,7 @@ type sftpSet struct {
 	all    map[io.Closer]struct{}
 }
 
-// maxExtraChannels is files' splitWorkers - 1, but for all transfers on one
+// maxExtraChannels equals files' splitWorkers - 1 today, but for all transfers on one
 // connection together: OpenSSH allows 10 sessions (MaxSessions) and terminals
 // need some. extraUsed counts the extras each connection holds. A var under
 // extraMu only so the OpenSSH benchmark can sweep more channels.
@@ -307,7 +308,14 @@ var (
 // errNoExtraSession: the connection's extra channels are all in use; the split uses fewer.
 var errNoExtraSession = errors.New("no extra sftp channel free on this connection")
 
-// takeExtra takes one of the connection's splitWorkers-1 extra channels without blocking.
+// freeExtras is how many extra channels conn has free right now.
+func freeExtras(conn *ssh.Client) int {
+	extraMu.Lock()
+	defer extraMu.Unlock()
+	return maxExtraChannels - extraUsed[conn]
+}
+
+// takeExtra takes one of the connection's maxExtraChannels extra channels without blocking.
 func takeExtra(conn *ssh.Client) (release func(), ok bool) {
 	extraMu.Lock()
 	defer extraMu.Unlock()
@@ -381,12 +389,9 @@ func (s *sftpSet) open(ctx context.Context, conn *ssh.Client) (*sftp.Client, err
 			return true
 		})
 		setup.mu.Lock()
-		dead, cl := setup.dead, setup.c
+		cl := setup.c
 		setup.mu.Unlock()
-		if c != nil && dead {
-			c.Close()
-		}
-		if cl != nil && (err != nil || dead) {
+		if cl != nil && err != nil {
 			s.del(cl)
 		}
 		ch <- res{c, err}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -471,5 +472,47 @@ func TestSafeRealDirNeedsOwnerOrRoot(t *testing.T) {
 	}
 	if _, ok := safeRealDir(g.c, "/home/missing", uid); ok {
 		t.Fatal("a missing folder passed")
+	}
+}
+
+// A file that will not split never touches the transfer's split slot, and one
+// that will waits for it. The slot is taken by hand, so nothing races.
+func TestSplitSlotOnlyForFilesThatSplit(t *testing.T) {
+	defer SetSplitMinForTest(1 << 20)()
+	for _, tc := range []struct {
+		name   string
+		extras func() int
+		noDirs bool // the server refuses Mkdir: the part file is exposed, no split
+		waits  bool
+	}{{"no extras free", func() int { return 0 }, false, false}, {"server refuses Mkdir", func() int { return 1 }, true, false}, {"extras free", func() int { return 1 }, false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newSplitRig(t)
+			src, want := bigSource(t, 2<<20)
+			p := splitPlan(t, g, src, true)
+			p.Extras = tc.extras
+			if tc.noDirs {
+				g.srv.DenySFTP("Mkdir")
+			}
+			split := make(chan struct{}, 1)
+			split <- struct{}{} // another split file holds it
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			_, err := p.upload(ctx, g.c, p.items[0], false, false, split, func(int64) {})
+			if tc.waits {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("a splitting file did not wait for the slot: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("a declined split waited for the slot: %v", err)
+			}
+			if got, _ := os.ReadFile(filepath.Join(g.root, "home", "big.bin")); !bytes.Equal(got, want) {
+				t.Fatal("content differs")
+			}
+			if g.asked.Load() != 0 {
+				t.Fatal("a declined split asked for extra channels")
+			}
+		})
 	}
 }
