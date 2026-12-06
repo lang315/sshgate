@@ -111,7 +111,14 @@ func TestScanSecretsMatchesOracle(t *testing.T) {
 	}
 	// a NUL only in a window's overlap does not make the next window binary
 	cases = append(cases, "\x00"+strings.Repeat("x", smallWin-1)+"\npassword=hunter2x\n")
+	step := 1 // under -race the edge cases past base sample every step-th; CI runs them all without it
+	if raceOn {
+		step = 6
+	}
 	for i, in := range cases {
+		if i >= base && i%step != 0 {
+			continue
+		}
 		for _, half := range []bool{false, true} {
 			checkSame(t, NewRedactor(vaultSec), in, smallWin, smallOver, half)
 			checkSame(t, NewRedactor(), in, smallWin, smallOver, half)

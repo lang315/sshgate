@@ -206,9 +206,16 @@ func TestScanMatchesOracleOnPatternVariants(t *testing.T) {
 	ctxs := [][2]string{{"a ", " b\n"}, {"\n", "\n"}, {"\xff ", "\xfe\n"}, {"x:", "\n"}}
 	r := NewRedactor()
 	done := map[string]bool{}
+	step := 1 // under -race every step-th new string; CI runs them all without it
+	if raceOn {
+		step = 6
+	}
 	check := func(in string) {
 		if !done[in] {
 			done[in] = true
+			if len(done)%step != 0 {
+				return
+			}
 			checkSame(t, r, in, 4096, smallOver, false)
 		}
 	}
