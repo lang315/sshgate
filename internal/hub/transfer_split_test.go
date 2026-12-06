@@ -107,8 +107,8 @@ func TestTransferSplitUpload(t *testing.T) {
 }
 
 // With no extra-channel budget an AI upload opens no extra sessions. A
-// budget-refused open also opens nothing, so this cannot go red without the
-// Plan.Extras line in Transfer; files.TestSplitSlotOnlyForFilesThatSplit
+// budget-refused open also opens nothing, so this stays green even with the
+// Plan.Extras line in Transfer removed; files.TestSplitSlotOnlyForFilesThatSplit
 // covers the Extras decision itself.
 func TestTransferSplitWithNoBudgetStaysOnOne(t *testing.T) {
 	defer files.SetSplitMinForTest(1 << 20)()
