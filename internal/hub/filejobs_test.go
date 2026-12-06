@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -549,6 +550,9 @@ func TestJobManyFilesFailedFolder(t *testing.T) {
 // TestJobManyFailuresKeepCapAndOrder: more failing files than the error cap;
 // the cap holds and two runs of the same failing tree list the same errors.
 func TestJobManyFailuresKeepCapAndOrder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 0 only sets read-only on Windows, so the reads do not fail")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root reads unreadable files")
 	}
