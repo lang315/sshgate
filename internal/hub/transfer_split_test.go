@@ -106,6 +106,34 @@ func TestTransferSplitUpload(t *testing.T) {
 	}
 }
 
+// With no extra-channel budget an AI upload opens no extra sessions. A
+// budget-refused open also opens nothing, so this cannot go red without the
+// Plan.Extras line in Transfer; files.TestSplitSlotOnlyForFilesThatSplit
+// covers the Extras decision itself.
+func TestTransferSplitWithNoBudgetStaysOnOne(t *testing.T) {
+	defer files.SetSplitMinForTest(1 << 20)()
+	extraMu.Lock()
+	old := maxExtraChannels
+	maxExtraChannels = 0
+	extraMu.Unlock()
+	defer func() { extraMu.Lock(); maxExtraChannels = old; extraMu.Unlock() }()
+	fx, proj, want, _ := aiSplitFixture(t, 3<<20+5, "auto")
+	base := fx.srv.SFTPOpens()
+	resp, err := fx.h.Transfer(context.Background(), upReq(proj))
+	if err != nil || resp.Files != 1 {
+		t.Fatalf("resp %+v err %v", resp, err)
+	}
+	if n := fx.srv.SFTPOpens() - base; n != 1 {
+		t.Fatalf("%d channels opened, want 1 (the transfer's own)", n)
+	}
+	if got, _ := os.ReadFile(filepath.Join(fx.root, "home", "big.bin")); !bytes.Equal(got, want) {
+		t.Fatal("content differs")
+	}
+	if recs := fileRecords(t, fx.store); len(recs) != 1 {
+		t.Fatalf("%d file audit records, want 1: %v", len(recs), recs)
+	}
+}
+
 func (r aiRes) unpack() (TransferResponse, error) { return r.r, r.err }
 
 func TestTransferSplitBelowThresholdUsesOneChannel(t *testing.T) {

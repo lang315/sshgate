@@ -362,6 +362,7 @@ func (h *Hub) runTransfer(ctx context.Context, r TransferRequest, dc sshx.DialCo
 		p, err = files.PlanUploadIn(ctx, c, root, r.Local, r.Remote[0])
 		if err == nil { // same connection as c, never a redial; a download never splits
 			p.Channels = func(ctx context.Context) (*sftp.Client, error) { return t.extra.open(ctx, conn) }
+			p.Extras = func() int { return freeExtras(conn) }
 		}
 	} else {
 		dest, oerr := root.OpenRoot(r.Local[0])
