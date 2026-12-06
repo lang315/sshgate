@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -218,4 +219,57 @@ func TestJobSplitEndedByServerSaveClosesEveryChannel(t *testing.T) {
 	if !waitFor(t, "every sftp session, the extras included, to be closed", func() bool { return fx.srv.SFTPLive() == 0 }) {
 		t.Fatalf("%d sftp sessions still live", fx.srv.SFTPLive())
 	}
+}
+
+// Transfers on one connection share its 3 extra channels, so terminals keep a
+// session; a transfer that finds none free runs on its own channel.
+func TestJobSplitExtrasAreSharedPerConnection(t *testing.T) {
+	defer files.SetSplitMinForTest(1 << 20)()
+	fx := filesHub(t)
+	src1, want1 := splitSource(t, 3<<20+7)
+	src2, want2 := splitSource(t, 3<<20+11)
+	src2b := filepath.Join(filepath.Dir(src2), "big2.bin")
+	if err := os.Rename(src2, src2b); err != nil {
+		t.Fatal(err)
+	}
+	plan(t, fx, map[string]any{"id": "m1", "server": "fs", "op": "upload", "sources": []string{src1}, "dest": "/home"})
+	plan(t, fx, map[string]any{"id": "m2", "server": "fs", "op": "upload", "sources": []string{src2b}, "dest": "/home"})
+	baseOpens, baseLive := fx.srv.SFTPOpens(), fx.srv.SFTPLive() // the two own channels, and any shared client
+	gate := make(chan struct{})
+	fx.srv.GateSFTP(gate)
+	for _, id := range []string{"m1", "m2"} {
+		if err := fx.c.Call(context.Background(), "files.run", map[string]any{"id": id, "conflict": "skip"}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !waitFor(t, "the extra opens to reach the server", func() bool { return fx.srv.SFTPOpens()-baseOpens >= 3 }) {
+		t.FailNow()
+	}
+	time.Sleep(300 * time.Millisecond) // a fourth open, if the budget let one through, lands now
+	if n, live := fx.srv.SFTPOpens()-baseOpens, fx.srv.SFTPLive()-baseLive; n != 3 || live > 3 {
+		t.Fatalf("%d extra channels opened, %d live beyond the own ones; want 3 and at most 3", n, live)
+	}
+	close(gate)
+	for pending := 2; pending > 0; { // either job may end first; waitNote would drop the other's note
+		select {
+		case n := <-fx.notes:
+			if n.method != "files.done" {
+				continue
+			}
+			var d map[string]any
+			json.Unmarshal(n.params, &d)
+			if d["copied"] != float64(1) || d["errorCount"] != float64(0) {
+				t.Fatalf("done %v", d)
+			}
+			pending--
+		case <-time.After(10 * time.Second):
+			t.Fatal("a job did not finish")
+		}
+	}
+	for name, want := range map[string][]byte{"big.bin": want1, "big2.bin": want2} {
+		if got, _ := os.ReadFile(filepath.Join(fx.root, "home", name)); !bytes.Equal(got, want) {
+			t.Fatalf("%s: content differs", name)
+		}
+	}
+	noPartFiles(t, filepath.Join(fx.root, "home"))
 }

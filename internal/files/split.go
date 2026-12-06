@@ -18,21 +18,19 @@ import (
 // as many SFTP channels (the transfer's own plus extra ones from
 // Plan.Channels). One number each, no user knob.
 const (
-	// 64 MiB job upload to OpenSSH, MiB/s at 20/100/200 ms RTT: N=1 61.7/13.3/6.7, 2 78.5/17.1/8.5, 3 94.7/19.2/10.2, 4 100.1/21.8/11.3, 6 111.4/24.2/12.6, 8 111.8/25.2/13.1 (before the path check below)
+	// 64 MiB job upload to OpenSSH, MiB/s at 20/100/200 ms RTT: N=1 61.7/13.3/6.7, 2 78.5/17.1/8.5, 3 94.7/19.2/10.2, 4 100.1/21.8/11.3, 6 111.4/24.2/12.6, 8 111.8/25.2/13.1
 	splitWorkers = 4
 	// N=4 vs 1, MiB/s at 20/100/200 ms: 16 MiB 27.1/6.1/3.1 vs 29.4/7.0/3.6; 32 MiB 53.8/11.1/5.7 vs 48.0/10.4/5.1; 64 MiB 87.0/19.6/9.9 vs 59.6/12.9/6.6
 	splitMin = 64 << 20
 )
 
 // splitMinSize and splitCount are the constants as vars, so a test can split
-// a small file or try another count.
+// a small file or try another count. They are atomics only as a race guard: a
+// stalled transfer of an earlier test may still read them when the next test
+// sets them. Only tests and the benchmark set them.
 var splitMinSize, splitCount atomic.Int64
 
 func init() { splitMinSize.Store(splitMin); splitCount.Store(splitWorkers) }
-
-// The two are atomics only as a race guard: a stalled transfer of an earlier
-// test may still read them when the next test sets them. Only tests and the
-// benchmark set them.
 
 // SetSplitMinForTest changes the split threshold and returns the undo. Tests only.
 func SetSplitMinForTest(n int64) (restore func()) { return SetSplitForTest(n, int(splitCount.Load())) }
