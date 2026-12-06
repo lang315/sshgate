@@ -123,7 +123,18 @@ func splitPlan(t *testing.T, g *splitRig, src string, withChannels bool) *Plan {
 	return p
 }
 
+// needSplit skips a test that needs an upload to split: safeRealDir refuses
+// folders Go reports as 0777 on Windows, so the test server never gets a split
+// there (the one-channel fallback is the right behaviour).
+func needSplit(t *testing.T) {
+	t.Helper()
+	if !posixModes {
+		t.Skip("no POSIX modes: safeRealDir refuses the folders, so the upload does not split")
+	}
+}
+
 func TestSplitUploadIsByteIdenticalWithModeAndTimes(t *testing.T) {
+	needSplit(t)
 	defer SetSplitMinForTest(1 << 20)()
 	g := newSplitRig(t)
 	src, want := bigSource(t, 3<<20+12345)
@@ -196,6 +207,7 @@ func TestSplitWithoutChannelsStaysOnOne(t *testing.T) {
 // The destination appears only after every range is in, and an existing one
 // is replaced only then (and only when overwrite was chosen).
 func TestSplitCommitsOnlyAfterEveryRange(t *testing.T) {
+	needSplit(t)
 	defer SetSplitMinForTest(1 << 20)()
 	g := newSplitRig(t)
 	src, want := bigSource(t, 2<<20)
@@ -242,6 +254,7 @@ func TestSplitExistingDestinationNotReplacedWithoutOverwrite(t *testing.T) {
 
 // A range that fails fails the file: no destination, no part file, no staging folder.
 func TestSplitFailedRangeLeavesNothing(t *testing.T) {
+	needSplit(t)
 	defer SetSplitMinForTest(1 << 20)()
 	g := newSplitRig(t)
 	src, _ := bigSource(t, 3<<20)
@@ -274,6 +287,7 @@ func TestSplitFailedRangeLeavesNothing(t *testing.T) {
 
 // A server that refuses extra channels still completes the file on the channels it has.
 func TestSplitRefusedChannelsFallBack(t *testing.T) {
+	needSplit(t)
 	defer SetSplitMinForTest(1 << 20)()
 	for _, allow := range []int{0, 1} {
 		g := newSplitRig(t)
@@ -295,6 +309,7 @@ func TestSplitRefusedChannelsFallBack(t *testing.T) {
 // Opens that never answer neither fail the file nor hold it up once its
 // ranges are done.
 func TestSplitStalledOpensDoNotHoldTheFile(t *testing.T) {
+	needSplit(t)
 	defer SetSplitMinForTest(1 << 20)()
 	g := newSplitRig(t)
 	g.srv.StallSFTPAfter(0)
@@ -315,6 +330,7 @@ func TestSplitStalledOpensDoNotHoldTheFile(t *testing.T) {
 // Only one split file runs at a time per transfer: the second waits for the
 // first's slot, so no more than splitWorkers-1 extra channels are ever open.
 func TestSplitOneFileAtATime(t *testing.T) {
+	needSplit(t)
 	defer SetSplitMinForTest(1 << 20)()
 	g := newSplitRig(t)
 	dir := t.TempDir()
@@ -478,6 +494,7 @@ func TestSafeRealDirNeedsOwnerOrRoot(t *testing.T) {
 // A file that will not split never touches the transfer's split slot, and one
 // that will waits for it. The slot is taken by hand, so nothing races.
 func TestSplitSlotOnlyForFilesThatSplit(t *testing.T) {
+	needSplit(t) // the "extras free" case waits for the slot only when the file splits
 	defer SetSplitMinForTest(1 << 20)()
 	for _, tc := range []struct {
 		name   string
