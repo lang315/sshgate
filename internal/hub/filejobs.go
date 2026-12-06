@@ -294,6 +294,36 @@ type sftpSet struct {
 	all    map[io.Closer]struct{}
 }
 
+// maxExtraChannels is files' splitWorkers - 1, but for all transfers on one
+// connection together: OpenSSH allows 10 sessions (MaxSessions) and terminals
+// need some. extraUsed counts the extras each connection holds.
+const maxExtraChannels = 3
+
+var (
+	extraMu   sync.Mutex
+	extraUsed = map[*ssh.Client]int{}
+)
+
+// errNoExtraSession: the connection's extra channels are all in use; the split uses fewer.
+var errNoExtraSession = errors.New("no extra sftp channel free on this connection")
+
+// takeExtra takes one of the connection's splitWorkers-1 extra channels without blocking.
+func takeExtra(conn *ssh.Client) (release func(), ok bool) {
+	extraMu.Lock()
+	defer extraMu.Unlock()
+	if extraUsed[conn] >= maxExtraChannels {
+		return nil, false
+	}
+	extraUsed[conn]++
+	return func() {
+		extraMu.Lock()
+		defer extraMu.Unlock()
+		if extraUsed[conn]--; extraUsed[conn] == 0 {
+			delete(extraUsed, conn)
+		}
+	}, true
+}
+
 // errTransferEnded: the job ended (closeAll ran) while a channel was being opened.
 var errTransferEnded = errors.New("the transfer ended")
 
@@ -320,7 +350,17 @@ func (s *sftpSet) open(ctx context.Context, conn *ssh.Client) (*sftp.Client, err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var pd struct {
+	release, ok := takeExtra(conn)
+	if !ok {
+		return nil, errNoExtraSession
+	}
+	kept := false // true once the release is the channel's end
+	defer func() {
+		if !kept {
+			release()
+		}
+	}()
+	var setup struct {
 		mu   sync.Mutex
 		c    io.Closer
 		dead bool
@@ -332,17 +372,17 @@ func (s *sftpSet) open(ctx context.Context, conn *ssh.Client) (*sftp.Client, err
 	ch := make(chan res, 1)
 	go func() {
 		c, err := sshx.OpenSFTP(conn, func(cl io.Closer) bool {
-			pd.mu.Lock()
-			defer pd.mu.Unlock()
-			if pd.dead || !s.add(cl) {
+			setup.mu.Lock()
+			defer setup.mu.Unlock()
+			if setup.dead || !s.add(cl) {
 				return false
 			}
-			pd.c = cl
+			setup.c = cl
 			return true
 		})
-		pd.mu.Lock()
-		dead, cl := pd.dead, pd.c
-		pd.mu.Unlock()
+		setup.mu.Lock()
+		dead, cl := setup.dead, setup.c
+		setup.mu.Unlock()
 		if c != nil && dead {
 			c.Close()
 		}
@@ -362,19 +402,29 @@ func (s *sftpSet) open(ctx context.Context, conn *ssh.Client) (*sftp.Client, err
 			}
 			return nil, r.err
 		}
-		pd.mu.Lock()
-		cl := pd.c
-		pd.mu.Unlock()
-		go func() { r.c.Wait(); s.del(cl) }()
+		setup.mu.Lock()
+		cl := setup.c
+		setup.mu.Unlock()
+		kept = true
+		go func() { r.c.Wait(); s.del(cl); release() }()
 		return r.c, nil
 	case <-ctx.Done():
-		pd.mu.Lock()
-		pd.dead = true
-		cl := pd.c
-		pd.mu.Unlock()
+		setup.mu.Lock()
+		setup.dead = true
+		cl := setup.c
+		setup.mu.Unlock()
 		if cl != nil {
+			s.del(cl)
 			cl.Close() // ends a setup stalled in its subsystem handshake
 		}
+		// the channel counts against the budget until the open returns
+		kept = true
+		go func() {
+			if r := <-ch; r.c != nil {
+				r.c.Close()
+			}
+			release()
+		}()
 		return nil, ctx.Err()
 	}
 }
