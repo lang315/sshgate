@@ -93,7 +93,11 @@ func TestCandidateLinesRandom(t *testing.T) {
 		"=", ":", ": ", " = ", " ", "  ", "\t", "\"", "'", "\\", "\\\"", "=>", ":=", "==", ",", ";", "[", "]", "(", ")", "{", "}", "<", ">", "$", "${", "%s", "/", "~/",
 		"abc12345", "hunter2x", "true", "null", "xxx", "Bearer ", "[REDACTED:secret]", "\n", "\r\n", "\r", "é", "\x00"}
 	rng := rand.New(rand.NewSource(7))
-	for i := 0; i < 20000; i++ {
+	step := 1 // under -race every step-th line (a multiple of 50, which cuts at every byte); CI runs them all without it
+	if raceOn {
+		step = 10
+	}
+	for i := 0; i < 20000; i += step {
 		var sb strings.Builder
 		for n := rng.Intn(12) + 1; n > 0; n-- {
 			sb.WriteString(pieces[rng.Intn(len(pieces))])
@@ -133,7 +137,12 @@ func TestScanTextEdges(t *testing.T) {
 			}
 		}
 	}
-	for _, in := range cases {
+	step := 1 // under -race every step-th case; CI runs them all without it
+	if raceOn {
+		step = 6
+	}
+	for i := 0; i < len(cases); i += step {
+		in := cases[i]
 		checkSame(t, NewRedactor(), in, smallWin, smallOver, false)
 		checkSame(t, NewRedactor(vaultSec), in, smallWin, smallOver, true)
 	}
