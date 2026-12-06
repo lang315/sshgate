@@ -387,7 +387,7 @@ func (p *Plan) download(ctx context.Context, c *sftp.Client, it item, replace bo
 	var orig fs.FileInfo
 	real := ""
 	if p.Channels != nil && p.Check == nil {
-		if fi, serr := src.Stat(); serr == nil && fi.Mode().IsRegular() && fi.Size() >= splitMinSize.Load() {
+		if fi, serr := src.Stat(); serr == nil && fi.Mode().IsRegular() && fi.Size() >= splitMinSize.Load() && (p.Extras == nil || p.Extras() >= 1) {
 			// Range workers reopen the source by its real path.
 			if r, rerr := c.RealPath(it.src); rerr == nil && path.IsAbs(r) {
 				orig, real = fi, r
