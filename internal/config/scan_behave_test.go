@@ -212,6 +212,10 @@ func TestScanMatchesOracleOnPatternVariants(t *testing.T) {
 			checkSame(t, r, in, 4096, smallOver, false)
 		}
 	}
+	// a kv rule's value part stays at its base form in the variants, which never
+	// counts; so each kvHead variant is also paired with values that do
+	vals := []string{"abc12345", `"abc12345"`, `'abc12345'`, `["abc12345"]`, `(abc12345`, `\"abc12345\"`}
+	paired, counted := 0, 0
 	for _, p := range patterns {
 		vs := regexVariants(t, p.re.String())
 		hits := 0
@@ -220,6 +224,16 @@ func TestScanMatchesOracleOnPatternVariants(t *testing.T) {
 				hits++
 			}
 			c := ctxs[i%len(ctxs)]
+			if p.re.String() == kvHead {
+				for _, val := range vals {
+					check(v + val)
+					check(c[0] + v + val + c[1])
+					paired++
+					if _, n := RedactPatterns(v + val); len(n) > 0 {
+						counted++
+					}
+				}
+			}
 			check(v)
 			check(c[0] + v + c[1])
 			if p.binary {
@@ -231,4 +245,9 @@ func TestScanMatchesOracleOnPatternVariants(t *testing.T) {
 			t.Errorf("no variant of %.40q matches it: the generator lost the pattern", p.re)
 		}
 	}
+	// the pairing must pair with values that count, or it checks nothing
+	if counted*3 < paired {
+		t.Errorf("only %d of %d key+value strings count: the values do not pair", counted, paired)
+	}
+	t.Logf("kv pairing: %d of %d count", counted, paired)
 }
