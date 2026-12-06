@@ -386,8 +386,9 @@ func (p *Plan) download(ctx context.Context, c *sftp.Client, it item, replace bo
 	// An AI download (Check set) never splits: its scan wants one pass.
 	var orig fs.FileInfo
 	real := ""
-	if p.Channels != nil && p.Check == nil {
-		if fi, serr := src.Stat(); serr == nil && fi.Mode().IsRegular() && fi.Size() >= splitMinSize.Load() && (p.Extras == nil || p.Extras() >= 1) {
+	// it.size is the planned size: a file that cannot split by it costs no stat.
+	if p.Channels != nil && p.Check == nil && it.size >= splitMinSize.Load() && (p.Extras == nil || p.Extras() >= 1) {
+		if fi, serr := src.Stat(); serr == nil && fi.Mode().IsRegular() && fi.Size() >= splitMinSize.Load() {
 			// Range workers reopen the source by its real path.
 			if r, rerr := c.RealPath(it.src); rerr == nil && path.IsAbs(r) {
 				orig, real = fi, r

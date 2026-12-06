@@ -260,6 +260,9 @@ func (h *rootFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 		}
 		return l, nil
 	case "Stat":
+		h.srv.mu.Lock()
+		h.srv.sftpStats++
+		h.srv.mu.Unlock()
 		fi, err := h.root.Stat(p)
 		if err != nil {
 			return nil, err

@@ -296,3 +296,33 @@ func TestSplitDownloadSlotOnlyForFilesThatSplit(t *testing.T) {
 		})
 	}
 }
+
+// A file that cannot split (below the threshold, or no extra channel free) is
+// copied exactly as before the split: no stat of the opened file, which would
+// cost a round trip per file. A splitting file does stat, which proves the count.
+func TestSplitDownloadNoStatForFilesThatWillNotSplit(t *testing.T) {
+	defer SetSplitMinForTest(1 << 20)()
+	for _, tc := range []struct {
+		name   string
+		size   int
+		extras func() int
+		more   bool // more than the one stat of WriteTo
+	}{
+		{"below threshold", 1<<20 - 1, nil, false},
+		{"no extras free", 2 << 20, func() int { return 0 }, false},
+		{"splits", 2 << 20, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDownRig(t, tc.size)
+			p := d.plan(t, true)
+			p.Extras = tc.extras
+			base := d.srv.SFTPStats()
+			if r := p.Run(context.Background(), d.c, false, nil); r.Copied != 1 || r.Errors.Count != 0 {
+				t.Fatalf("%+v", r)
+			}
+			if got := d.srv.SFTPStats() - base; (got > 1) != tc.more {
+				t.Fatalf("%d stat requests during the run, want more than 1: %v", got, tc.more)
+			}
+		})
+	}
+}
