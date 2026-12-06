@@ -295,7 +295,7 @@ func TestJobPlanningStalledWalkIsForceStoppedAfterGrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := mgr.NewSFTP()
+	c, _, err := mgr.NewSFTPOn()
 	if err != nil {
 		t.Fatal(err)
 	}

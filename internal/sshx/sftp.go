@@ -143,15 +143,9 @@ func (m *Manager) SFTP() (*sftp.Client, error) {
 	return c, nil
 }
 
-// NewSFTP opens a client on its own channel for one job; the caller closes it.
-func (m *Manager) NewSFTP() (*sftp.Client, error) {
-	c, _, err := m.NewSFTPOn()
-	return c, err
-}
-
-// NewSFTPOn is NewSFTP that also returns the SSH client the channel is on,
-// so a caller can open more channels on that very connection (OpenSFTP)
-// without ever redialling.
+// NewSFTPOn opens a client on its own channel for one job (the caller closes
+// it) and also returns the SSH client the channel is on, so a caller can open
+// more channels on that very connection (OpenSFTP) without ever redialling.
 func (m *Manager) NewSFTPOn() (*sftp.Client, *ssh.Client, error) {
 	m.mu.Lock()
 	err := m.ensure()
