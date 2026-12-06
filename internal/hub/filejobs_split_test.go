@@ -81,7 +81,7 @@ func wantFileAudit(t *testing.T, fx filesFixture, jobs int) []map[string]any {
 	var ends []map[string]any
 	starts := 0
 	for _, r := range recs {
-		if r["action"] != "upload" || r["server"] != "fs" {
+		if (r["action"] != "upload" && r["action"] != "download") || r["server"] != "fs" {
 			t.Fatalf("unexpected file record %v", r)
 		}
 		for k := range r {

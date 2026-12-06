@@ -233,3 +233,31 @@ func TestJobSplitDownloadEndedByServerSaveClosesEveryChannel(t *testing.T) {
 		t.Fatalf("left in the destination: %v", ents)
 	}
 }
+
+// With no extra channel free a large download takes the unsplit path: it opens
+// no session beyond its own, and the content is right.
+func TestJobSplitDownloadWithNoBudgetStaysOnOne(t *testing.T) {
+	defer files.SetSplitMinForTest(1 << 20)()
+	extraMu.Lock()
+	old := maxExtraChannels
+	maxExtraChannels = 0
+	extraMu.Unlock()
+	defer func() { extraMu.Lock(); maxExtraChannels = old; extraMu.Unlock() }()
+	fx := filesHub(t)
+	_, want := splitRemote(t, fx, 3<<20+5)
+	dest := t.TempDir()
+	planDown(t, fx, "z2", dest)
+	base := fx.srv.SFTPOpens()
+	d := run(t, fx, "z2", "skip")
+	if d["copied"] != float64(1) || d["errorCount"] != float64(0) {
+		t.Fatalf("done %v", d)
+	}
+	if n := fx.srv.SFTPOpens() - base; n != 0 {
+		t.Fatalf("%d extra sftp sessions opened with no budget", n)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dest, "big.bin")); !bytes.Equal(got, want) {
+		t.Fatal("content differs")
+	}
+	noPartFiles(t, dest)
+	wantFileAudit(t, fx, 1)
+}

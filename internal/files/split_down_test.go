@@ -3,6 +3,7 @@ package files
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -256,4 +257,42 @@ func TestSplitDownloadSourceGrowingFailsTheFile(t *testing.T) {
 		t.Fatalf("a grown source was committed or not reported: %+v", r)
 	}
 	d.nothingLocal(t)
+}
+
+// A download takes the transfer's one split slot only when it will split: with
+// no extra channel free it must not wait for another file's slot.
+func TestSplitDownloadSlotOnlyForFilesThatSplit(t *testing.T) {
+	defer SetSplitMinForTest(1 << 20)()
+	for _, tc := range []struct {
+		name   string
+		extras func() int
+		waits  bool
+	}{{"no extras free", func() int { return 0 }, false}, {"extras free", func() int { return 1 }, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDownRig(t, 2<<20)
+			p := d.plan(t, true)
+			p.Extras = tc.extras
+			split := make(chan struct{}, 1)
+			split <- struct{}{} // another split file holds it
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			it := p.items[0]
+			_, err := p.download(ctx, d.c, it, false, split, func(int64) {})
+			if tc.waits {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("a splitting file did not wait for the slot: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("a declined split waited for the slot: %v", err)
+			}
+			if got, _ := os.ReadFile(filepath.Join(d.dest, "big.bin")); !bytes.Equal(got, d.want) {
+				t.Fatal("content differs")
+			}
+			if d.asked.Load() != 0 {
+				t.Fatal("a declined split asked for extra channels")
+			}
+		})
+	}
 }
