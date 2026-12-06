@@ -116,6 +116,7 @@ func regexVariants(t *testing.T, expr string) []string {
 					}
 				}
 			}
+			// few: just the three counts around min, the rest multiplies with siblings
 			return variants{rep(v.base, n.Min), all, all[:3], []string{rep(v.base, n.Min)}}
 		case syntax.OpAlternate:
 			out := variants{}
@@ -144,7 +145,7 @@ func regexVariants(t *testing.T, expr string) []string {
 						next = append(next, a+b)
 					}
 				}
-				out.alts = next[:min(len(next), 12)]
+				out.alts = next[:min(len(next), 12)] // 12 bounds the products of a long concat
 			}
 			join := func(i int, s string, j int, a string) string {
 				b := ""
@@ -176,7 +177,7 @@ func regexVariants(t *testing.T, expr string) []string {
 					}
 				}
 			}
-			out.few = out.all[:min(len(out.all), 16)]
+			out.few = out.all[:min(len(out.all), 16)] // 16 bounds the few of a parent
 			return out
 		}
 		return one("") // empty match, anchors and \b

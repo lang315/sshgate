@@ -139,8 +139,8 @@ func TestScanTextEdges(t *testing.T) {
 	}
 }
 
-// candidateLines stays linear on one long line full of anchors: a hostile file
-// must not make the narrowing slower than the full pass it replaces.
+// candidateLines stays linear on one long line full of anchors: 512 KiB must
+// finish well inside a fixed bound (a quadratic scan takes minutes).
 func TestCandidateLinesLongLine(t *testing.T) {
 	for _, piece := range []string{"cookie ", "password=null "} {
 		in := strings.Repeat(piece, (512<<10)/len(piece))

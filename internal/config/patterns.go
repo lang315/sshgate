@@ -15,6 +15,8 @@ var RedactKinds = []string{"private_key", "password", "secret", "auth_header", "
 // pairs are consumed first, so a value ending in an escaped backslash closes.
 const escQuoted = `\\"(?:\\{4}|\\{3}"|\\{2}[^"\\\r\n]|\\[^"\\\r\n]|[^\\\r\n])*\\"`
 
+// A new or changed rule here must follow the pattern-editor rule in CLAUDE.md
+// (TestRuleListsCoverPatterns fails when a hand-kept test list misses it).
 var (
 	// A whole PEM private key block; with no END line it runs to the end.
 	pemRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)`)
