@@ -173,7 +173,10 @@ var clsKeyChar = class("A-Za-z0-9_.-") // kvHead's key characters
 // and keyKind to accept the run as the code does; headers need a name word.
 // A superset of the lines that mark, never a subset.
 func candidateLines(s string) string {
-	low := make([]byte, len(s)) // by hand: strings.ToLower turns invalid UTF-8 into U+FFFD and shifts byte offsets
+	// by hand: strings.ToLower turns invalid UTF-8 into U+FFFD and shifts byte
+	// offsets, and valid runes change length too (U+212A KELVIN SIGN, 3 bytes,
+	// lowers to "k", 1), which needsFullPass sends to the full pass.
+	low := make([]byte, len(s))
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if 'A' <= c && c <= 'Z' {
