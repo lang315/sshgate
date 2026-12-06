@@ -221,11 +221,15 @@ func TestSplitDownloadSwappedSourceFailsTheFile(t *testing.T) {
 	os.Chtimes(other, mt, mt)
 	p := d.plan(t, false)
 	var once sync.Once
+	var renameErr error
 	p.Channels = func(ctx context.Context) (*sftp.Client, error) {
-		once.Do(func() { os.Rename(other, d.remote) })
+		once.Do(func() { renameErr = os.Rename(other, d.remote) })
 		return d.channels(ctx)
 	}
 	r := p.Run(context.Background(), d.c, false, nil)
+	if renameErr != nil { // Windows cannot rename over a file the server holds open
+		t.Skipf("the source cannot be swapped: %v", renameErr)
+	}
 	if r.Copied != 0 || r.Errors.Count != 1 {
 		t.Fatalf("a swapped source was committed: %+v", r)
 	}
