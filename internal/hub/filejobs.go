@@ -110,7 +110,7 @@ func (d *fileDoor) get(id string) *fileJob {
 // (ctx alone does not stop pkg/sftp's calls) and, if it has not finished
 // within cancelGrace, its SFTP channel is closed to force it. j.c may still
 // be nil while planning (files.plan assigns it, under j.mu, only once
-// mgr.NewSFTP returns), so the grace closure reads it under j.mu and
+// mgr.NewSFTPOn returns), so the grace closure reads it under j.mu and
 // tolerates nil.
 func (j *fileJob) end(reason string) { j.endIf(reason, "") }
 
@@ -489,7 +489,7 @@ func registerJobMethods(s *rpc.Server, h *Hub) (closeAll func()) {
 			cancel()
 			return nil, fmt.Errorf("job %q already exists", p.ID)
 		}
-		// Added before NewSFTP (which can itself block on a stalled server):
+		// Added before NewSFTPOn (which can itself block on a stalled server):
 		// a server change arriving during setup must still end this job, not
 		// just ones that reached "planned" or "running".
 		h.files.add(j)
