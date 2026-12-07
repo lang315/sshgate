@@ -80,18 +80,27 @@ func (h *rootFS) hostileDir(p string) bool {
 type gated struct {
 	f    *os.File
 	gate chan struct{}
+	done chan struct{} // the server's: a stopped server releases a gated request
 }
 
 func (g gated) ReadAt(b []byte, off int64) (int, error) {
 	if g.gate != nil {
-		<-g.gate
+		select {
+		case <-g.gate:
+		case <-g.done:
+			return 0, io.ErrClosedPipe
+		}
 	}
 	return g.f.ReadAt(b, off)
 }
 
 func (g gated) WriteAt(b []byte, off int64) (int, error) {
 	if g.gate != nil {
-		<-g.gate
+		select {
+		case <-g.gate:
+		case <-g.done:
+			return 0, io.ErrClosedPipe
+		}
 	}
 	return g.f.WriteAt(b, off)
 }
@@ -106,7 +115,7 @@ func (h *rootFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gated{f, h.gate()}, nil
+	return gated{f, h.gate(), h.srv.done}, nil
 }
 
 func (h *rootFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
@@ -124,7 +133,7 @@ func (h *rootFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gated{f, h.gate()}, nil
+	return gated{f, h.gate(), h.srv.done}, nil
 }
 
 func (h *rootFS) Filecmd(r *sftp.Request) error {
@@ -161,7 +170,19 @@ func (h *rootFS) Filecmd(r *sftp.Request) error {
 		if fi, err := h.root.Stat(path.Dir(p)); err == nil {
 			mode |= fi.Mode() & fs.ModeSetgid
 		}
-		return h.root.Chmod(p, mode)
+		if err := h.root.Chmod(p, mode); err != nil {
+			return err
+		}
+		h.srv.mu.Lock()
+		gate := h.srv.mkdirGate
+		h.srv.mu.Unlock()
+		if gate != nil { // the folder exists; only the reply waits
+			select {
+			case <-gate:
+			case <-h.srv.done:
+			}
+		}
+		return nil
 	case "Link":
 		return h.root.Link(p, rel(r.Target))
 	case "Symlink": // Filepath is the link's target, Target the link itself
