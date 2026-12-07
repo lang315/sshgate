@@ -23,10 +23,21 @@ type sftpConn struct {
 
 // newSFTP opens the sftp subsystem on its own channel. Unlike
 // sftp.NewClient, it closes the session when the subsystem is refused.
-func newSFTP(client *ssh.Client) (*sftp.Client, error) {
+func newSFTP(client *ssh.Client) (*sftp.Client, error) { return OpenSFTP(client, nil) }
+
+// OpenSFTP is newSFTP for a caller that must be able to end the setup. track,
+// when set, is called with the channel's closer as soon as the session is
+// open, before the subsystem request that can hang; if it returns false the
+// session is closed and OpenSFTP fails. Closing what track was given ends a
+// stalled setup at once, and later closes the finished client's channel.
+func OpenSFTP(client *ssh.Client, track func(io.Closer) bool) (*sftp.Client, error) {
 	s, err := client.NewSession()
 	if err != nil {
 		return nil, err
+	}
+	if track != nil && !track(s) {
+		s.Close()
+		return nil, errors.New("SFTP setup refused")
 	}
 	w, err := s.StdinPipe()
 	if err != nil {
@@ -134,12 +145,24 @@ func (m *Manager) SFTP() (*sftp.Client, error) {
 
 // NewSFTP opens a client on its own channel for one job; the caller closes it.
 func (m *Manager) NewSFTP() (*sftp.Client, error) {
+	c, _, err := m.NewSFTPOn()
+	return c, err
+}
+
+// NewSFTPOn is NewSFTP that also returns the SSH client the channel is on,
+// so a caller can open more channels on that very connection (OpenSFTP)
+// without ever redialling.
+func (m *Manager) NewSFTPOn() (*sftp.Client, *ssh.Client, error) {
 	m.mu.Lock()
 	err := m.ensure()
 	client := m.client
 	m.mu.Unlock()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return newSFTP(client)
+	c, err := newSFTP(client)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, client, nil
 }

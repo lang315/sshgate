@@ -3,13 +3,16 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 
 	"github.com/lang315/sshgate/internal/broker"
 	"github.com/lang315/sshgate/internal/files"
@@ -73,6 +76,8 @@ type fileJob struct {
 	h          *Hub
 	door       *fileDoor
 	c          *sftp.Client
+	conn       *ssh.Client // the connection c is on; extra channels open on it, never on a redial
+	extra      sftpSet     // the extra channels of a split file
 	ctx        context.Context
 	cancel     context.CancelFunc
 
@@ -141,6 +146,7 @@ func (j *fileJob) endIf(reason, onlyIn string) bool {
 			if c != nil {
 				c.Close()
 			}
+			j.extra.closeAll()
 		})
 	}
 	return true
@@ -210,6 +216,10 @@ func (j *fileJob) run(conflict string) error {
 	j.expire.Stop()
 	p := j.plan
 	j.mu.Unlock()
+	if j.op == files.OpUpload {
+		p.Channels = func(ctx context.Context) (*sftp.Client, error) { return j.extra.open(ctx, j.conn) }
+		p.Extras = func() int { return freeExtras(j.conn) }
+	}
 	j.h.auditFile(broker.FileRecord{Phase: "start", Action: string(j.op), Server: j.server, Host: j.dc.Host, Port: j.dc.Port,
 		Remote: p.Remote, Local: p.Local, Conflict: conflict, Files: p.Files, Bytes: p.Bytes})
 	go func() {
@@ -245,6 +255,7 @@ func (j *fileJob) finish(r files.Result, planErr error) {
 			p.Close()
 		}
 		j.c.Close()
+		j.extra.closeAll()
 		j.h.files.remove(j)
 		j.door.mu.Lock()
 		if j.door.jobs[j.id] == j {
@@ -270,6 +281,170 @@ func (j *fileJob) finish(r files.Result, planErr error) {
 		})
 		close(j.done)
 	})
+}
+
+// sftpSet is the extra SFTP channels a job opened for a split file, so that
+// the job's end can close every one, as it closes j.c. A channel is
+// registered as soon as its session is open, before the subsystem request
+// that can hang on a stalled server, so closeAll ends a stalled setup too.
+// The run closes each finished channel itself when its file ends; closeAll
+// closes what is left and refuses any later open.
+type sftpSet struct {
+	mu     sync.Mutex
+	closed bool
+	all    map[io.Closer]struct{}
+}
+
+// maxExtraChannels equals files' splitWorkers - 1 today, but for all transfers on one
+// connection together: OpenSSH allows 10 sessions (MaxSessions) and terminals
+// need some. extraUsed counts the extras each connection holds. A var under
+// extraMu only so tests and the OpenSSH benchmark can change it.
+var (
+	extraMu          sync.Mutex
+	maxExtraChannels = 3
+	extraUsed        = map[*ssh.Client]int{}
+)
+
+// errNoExtraSession: the connection's extra channels are all in use; the split uses fewer.
+var errNoExtraSession = errors.New("no extra sftp channel free on this connection")
+
+// freeExtras is how many extra channels conn has free right now.
+func freeExtras(conn *ssh.Client) int {
+	extraMu.Lock()
+	defer extraMu.Unlock()
+	return maxExtraChannels - extraUsed[conn]
+}
+
+// takeExtra takes one of the connection's maxExtraChannels extra channels without blocking.
+func takeExtra(conn *ssh.Client) (release func(), ok bool) {
+	extraMu.Lock()
+	defer extraMu.Unlock()
+	if extraUsed[conn] >= maxExtraChannels {
+		return nil, false
+	}
+	extraUsed[conn]++
+	return func() {
+		extraMu.Lock()
+		defer extraMu.Unlock()
+		if extraUsed[conn]--; extraUsed[conn] == 0 {
+			delete(extraUsed, conn)
+		}
+	}, true
+}
+
+// errTransferEnded: the job ended (closeAll ran) while a channel was being opened.
+var errTransferEnded = errors.New("the transfer ended")
+
+func (s *sftpSet) add(c io.Closer) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.all == nil {
+		s.all = map[io.Closer]struct{}{}
+	}
+	s.all[c] = struct{}{}
+	return true
+}
+
+func (s *sftpSet) del(c io.Closer) { s.mu.Lock(); delete(s.all, c); s.mu.Unlock() }
+
+// open opens one more channel on conn, the connection the job's own channel
+// is on: a connection that is gone fails the open, it is never redialled.
+// It returns as soon as ctx is done, whatever the server is doing, closing
+// the half-open channel; a client that finishes just then is closed too.
+func (s *sftpSet) open(ctx context.Context, conn *ssh.Client) (*sftp.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	release, ok := takeExtra(conn)
+	if !ok {
+		return nil, errNoExtraSession
+	}
+	kept := false // true once the release is the channel's end
+	defer func() {
+		if !kept {
+			release()
+		}
+	}()
+	var setup struct {
+		mu   sync.Mutex
+		c    io.Closer
+		dead bool
+	}
+	type res struct {
+		c   *sftp.Client
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		c, err := sshx.OpenSFTP(conn, func(cl io.Closer) bool {
+			setup.mu.Lock()
+			defer setup.mu.Unlock()
+			if setup.dead || !s.add(cl) {
+				return false
+			}
+			setup.c = cl
+			return true
+		})
+		setup.mu.Lock()
+		cl := setup.c
+		setup.mu.Unlock()
+		if cl != nil && err != nil {
+			s.del(cl)
+		}
+		ch <- res{c, err}
+	}()
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return nil, errTransferEnded
+			}
+			return nil, r.err
+		}
+		setup.mu.Lock()
+		cl := setup.c
+		setup.mu.Unlock()
+		kept = true
+		go func() { r.c.Wait(); s.del(cl); release() }()
+		return r.c, nil
+	case <-ctx.Done():
+		setup.mu.Lock()
+		setup.dead = true
+		cl := setup.c
+		setup.mu.Unlock()
+		if cl != nil {
+			s.del(cl)
+			cl.Close() // ends a setup stalled in its subsystem handshake
+		}
+		// the channel counts against the budget until the open returns
+		kept = true
+		go func() {
+			if r := <-ch; r.c != nil {
+				r.c.Close()
+			}
+			release()
+		}()
+		return nil, ctx.Err()
+	}
+}
+
+func (s *sftpSet) closeAll() {
+	s.mu.Lock()
+	s.closed = true
+	cs := make([]io.Closer, 0, len(s.all))
+	for c := range s.all {
+		cs = append(cs, c)
+	}
+	s.mu.Unlock()
+	for _, c := range cs {
+		c.Close()
+	}
 }
 
 // registerJobMethods adds files.plan/run/cancel/cancelAll for one door and
@@ -318,7 +493,7 @@ func registerJobMethods(s *rpc.Server, h *Hub) (closeAll func()) {
 		// a server change arriving during setup must still end this job, not
 		// just ones that reached "planned" or "running".
 		h.files.add(j)
-		c, err := mgr.NewSFTP()
+		c, conn, err := mgr.NewSFTPOn()
 		if err != nil {
 			cancel()
 			d.mu.Lock()
@@ -329,7 +504,7 @@ func registerJobMethods(s *rpc.Server, h *Hub) (closeAll func()) {
 			return nil, err
 		}
 		j.mu.Lock()
-		j.c = c
+		j.c, j.conn = c, conn
 		j.mu.Unlock()
 		go j.planWalk(p.Sources, p.Dest)
 		return map[string]any{}, nil
