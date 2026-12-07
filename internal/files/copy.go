@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/pkg/sftp"
 )
@@ -79,8 +80,22 @@ func (p *Plan) Run(ctx context.Context, c *sftp.Client, overwrite bool, progress
 	return r
 }
 
+// fileWorkers is how many files of one transfer are in flight at once.
+const fileWorkers = 32 // 100 small files at 100 ms RTT: 4 → 3.9, 8 → 6.3, 16 → 8.8, 32 → 11.7, 64 → 12.9 files/s
+
+// outcome is what became of one plan item; the run folds them in item order,
+// so results do not depend on which worker finished first.
+type outcome struct {
+	set     bool // decided; an item never decided ends the fold
+	skipped bool
+	file    bool // a file that was copied or tried
+	n       int64
+	err     error
+	fatal   bool
+	aborted bool // cut short by a cancel; the serial loop would not have recorded it
+}
+
 func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, progress Progress, r *Result) {
-	var done int64
 	var made []item              // folders this run created; their final mode is set last
 	private := map[string]bool{} // their paths: 0700 until then, so nothing staged in them
 	var failedDirs []string      // folders whose mkdir failed; nothing under them is written
@@ -92,24 +107,38 @@ func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, prog
 			p.setDirMode(c, made[i])
 		}
 	}()
-	for _, it := range p.items {
-		if ctx.Err() != nil {
-			return
+	// A fatal error cancels the siblings in flight through wctx.
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex // keeps progress totals in step with the callbacks
+	var total int64
+	out := make([]outcome, len(p.items))
+	sem := make(chan struct{}, fileWorkers)
+	var wg sync.WaitGroup
+	// every worker is done before the deferred folder modes run
+	defer wg.Wait()
+dispatch:
+	for i, it := range p.items {
+		if wctx.Err() != nil {
+			break
 		}
+		o := &out[i]
 		if under(it.rel, failedDirs) {
-			r.Errors.Add(it.rel, errParentMissing)
+			*o = outcome{set: true, err: errParentMissing}
 			continue
 		}
 		if it.dir {
+			o.set = true
 			if it.exists {
 				continue
 			}
 			if err := p.mkdir(c, it.rel); err != nil {
 				if isFatal(err) {
-					r.Fatal = err
-					return
+					*o = outcome{set: true, err: err, fatal: true}
+					cancel()
+					break
 				}
-				r.Errors.Add(it.rel, err)
+				*o = outcome{set: true, err: err}
 				failedDirs = append(failedDirs, it.rel)
 				continue
 			}
@@ -119,45 +148,87 @@ func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, prog
 		}
 		if it.exists {
 			if !overwrite {
-				r.Skipped++
+				*o = outcome{set: true, skipped: true}
 				continue
 			}
 			if noReplace {
-				r.Errors.Add(it.rel, errNoReplace)
+				*o = outcome{set: true, err: errNoReplace}
 				continue
 			}
 		}
-		base := done
-		prog := func(n int64) { progress(it.rel, base+n, p.Bytes) }
-		var n int64
-		var err error
-		if p.Op == OpDownload {
-			n, err = p.download(ctx, c, it, overwrite && it.exists, prog)
-		} else {
-			n, err = p.upload(ctx, c, it, overwrite && it.exists, private[path.Dir(it.rel)], prog)
+		select {
+		case sem <- struct{}{}:
+		case <-wctx.Done():
+			break dispatch
 		}
-		done += n
-		if err != nil {
-			if ctx.Err() != nil {
+		inPrivate := private[path.Dir(it.rel)]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			var last int64 // this file's bytes so far; callbacks may arrive out of order
+			prog := func(n int64) {
+				mu.Lock()
+				defer mu.Unlock()
+				if n > last {
+					total += n - last
+					last = n
+					progress(it.rel, total, p.Bytes)
+				}
+			}
+			var n int64
+			var err error
+			if p.Op == OpDownload {
+				n, err = p.download(wctx, c, it, overwrite && it.exists, prog)
+			} else {
+				n, err = p.upload(wctx, c, it, overwrite && it.exists, inPrivate, prog)
+			}
+			*o = outcome{set: true, file: true, n: n, err: err}
+			if err == nil {
 				return
 			}
-			if isFatal(err) {
-				r.Fatal = err
-				return
+			switch {
+			case ctx.Err() != nil:
+				o.aborted = true
+			case isFatal(err):
+				o.fatal = true
+				cancel()
+			case wctx.Err() != nil: // a sibling went fatal; the serial loop never started this file
+				o.aborted = true
 			}
+		}()
+	}
+	wg.Wait()
+	// Items are dispatched in order, so the undecided ones are a tail. Every
+	// decided one is folded, even past a fatal or an aborted sibling: a file
+	// that committed before the failure must still count (the audit's ground
+	// truth). The first fatal in item order is the run's.
+	for i, o := range out {
+		if !o.set {
+			break
+		}
+		switch {
+		case o.aborted:
+		case o.skipped:
+			r.Skipped++
+		case o.fatal:
+			if r.Fatal == nil {
+				r.Fatal = o.err
+			}
+		case o.err != nil:
 			var re *refusedError
-			if errors.As(err, &re) {
+			if errors.As(o.err, &re) {
 				r.RefusedCount++
 				if len(r.Refused) < MaxErrors {
-					r.Refused = append(r.Refused, Refusal{Path: it.rel, Kinds: re.kinds})
+					r.Refused = append(r.Refused, Refusal{Path: p.items[i].rel, Kinds: re.kinds})
 				}
 				continue
 			}
-			r.Errors.Add(it.rel, err)
-			continue
+			r.Errors.Add(p.items[i].rel, o.err)
+		case o.file:
+			r.Copied++
+			r.Bytes += o.n
 		}
-		r.Copied++
-		r.Bytes += n
 	}
 }
 
