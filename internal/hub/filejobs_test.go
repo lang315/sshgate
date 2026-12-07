@@ -642,3 +642,82 @@ func TestJobManyFilesEndedByServerSave(t *testing.T) {
 	}
 	// part files may remain: the connection is gone, so nothing can remove them
 }
+
+// TestJobUploadPlanAgainstExistingTree: the plan reads each remote folder
+// once instead of asking about every item, and must say what asking would.
+func TestJobUploadPlanAgainstExistingTree(t *testing.T) {
+	fx := filesHub(t)
+	src := filepath.Join(t.TempDir(), "proj")
+	for f, body := range map[string]string{
+		"a.txt": "a", "same/b.txt": "b", "same/c.txt": "c", "new/d.txt": "d", "new/deep/e.txt": "e",
+		"blocked/f.txt": "f", "Mixed/g.txt": "g",
+	} {
+		os.MkdirAll(filepath.Dir(filepath.Join(src, f)), 0o755)
+		os.WriteFile(filepath.Join(src, f), []byte(body), 0o644)
+	}
+	home := filepath.Join(fx.root, "home", "proj")
+	os.MkdirAll(filepath.Join(home, "same"), 0o755)
+	os.WriteFile(filepath.Join(home, "a.txt"), []byte("old"), 0o644)
+	os.WriteFile(filepath.Join(home, "same", "c.txt"), []byte("old"), 0o644)
+	os.WriteFile(filepath.Join(home, "blocked"), []byte("a file"), 0o644) // where the upload has a folder
+
+	p := plan(t, fx, map[string]any{"id": "e1", "server": "fs", "op": "upload", "sources": []string{src}, "dest": "/home"})
+	// proj, same, new, new/deep, Mixed are folders; blocked and its file are the error
+	if p["files"] != float64(6) || p["dirs"] != float64(5) || p["bytes"] != float64(6) {
+		t.Fatalf("planned %v", p)
+	}
+	if c := p["conflicts"].(map[string]any); c["count"] != float64(2) {
+		t.Fatalf("conflicts %v", c)
+	}
+	if p["errorCount"] != float64(1) || !strings.HasPrefix(p["errors"].([]any)[0].(string), "proj/blocked: ") {
+		t.Fatalf("errors %v", p["errors"])
+	}
+	if d := run(t, fx, "e1", "skip"); d["copied"] != float64(4) || d["skipped"] != float64(2) {
+		t.Fatalf("done %v", d)
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, "a.txt")); string(b) != "old" {
+		t.Fatal("skip replaced a file")
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, "new", "deep", "e.txt")); string(b) != "e" {
+		t.Fatal("new tree not uploaded")
+	}
+
+	os.Remove(filepath.Join(home, "blocked"))
+	p = plan(t, fx, map[string]any{"id": "e2", "server": "fs", "op": "upload", "sources": []string{src}, "dest": "/home"})
+	if p["files"] != float64(7) || p["dirs"] != float64(6) || p["errorCount"] != float64(0) || p["conflicts"].(map[string]any)["count"] != float64(6) {
+		t.Fatalf("planned %v", p)
+	}
+	if d := run(t, fx, "e2", "overwrite"); d["copied"] != float64(7) || d["errorCount"] != float64(0) {
+		t.Fatalf("done %v", d)
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, "same", "c.txt")); string(b) != "c" {
+		t.Fatal("overwrite did not replace")
+	}
+	noPartFiles(t, filepath.Join(fx.root, "home"))
+}
+
+// TestJobUploadPlanManyTopLevelSources: more than a few sources are checked
+// against one listing of the destination, with the same result as one by one.
+func TestJobUploadPlanManyTopLevelSources(t *testing.T) {
+	fx := filesHub(t)
+	dir := t.TempDir()
+	var sources []string
+	for i := 0; i < 12; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("f%02d", i))
+		os.WriteFile(p, []byte("new"), 0o644)
+		sources = append(sources, p)
+	}
+	os.MkdirAll(filepath.Join(fx.root, "home", "f03"), 0o755) // a folder where the upload has a file
+	os.WriteFile(filepath.Join(fx.root, "home", "f05"), []byte("old"), 0o644)
+
+	p := plan(t, fx, map[string]any{"id": "t1", "server": "fs", "op": "upload", "sources": sources, "dest": "/home"})
+	if p["files"] != float64(11) || p["errorCount"] != float64(1) || p["conflicts"].(map[string]any)["count"] != float64(1) {
+		t.Fatalf("planned %v", p)
+	}
+	if !strings.HasPrefix(p["errors"].([]any)[0].(string), "f03: ") {
+		t.Fatalf("errors %v", p["errors"])
+	}
+	if d := run(t, fx, "t1", "skip"); d["copied"] != float64(10) || d["skipped"] != float64(1) {
+		t.Fatalf("done %v", d)
+	}
+}

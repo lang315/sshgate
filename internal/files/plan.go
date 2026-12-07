@@ -241,6 +241,7 @@ func PlanUpload(ctx context.Context, c *sftp.Client, sources []string, dest stri
 	}
 	p := &Plan{Op: OpUpload, dest: dest, Remote: []string{dest}, Local: sources}
 	w := &walker{ctx: ctx, p: p, seen: map[string]map[string]bool{}}
+	top := topDir(w, c, dest, len(sources))
 	for _, s := range sources {
 		if !filepath.IsAbs(s) {
 			p.Close()
@@ -277,7 +278,7 @@ func PlanUpload(ctx context.Context, c *sftp.Client, sources []string, dest stri
 			p.Errors.Add(base, bare(err))
 			continue
 		}
-		if err := w.up(c, root, inRoot, base, fi, 0); err != nil {
+		if err := w.up(c, root, inRoot, base, fi, 0, top); err != nil {
 			p.Close()
 			return nil, err
 		}
@@ -305,6 +306,7 @@ func PlanUploadIn(ctx context.Context, c *sftp.Client, root *os.Root, sources []
 	}
 	p := &Plan{Op: OpUpload, dest: dest, Remote: []string{dest}, Local: sources}
 	w := &walker{ctx: ctx, p: p, seen: map[string]map[string]bool{"": {}}}
+	top := topDir(w, c, dest, len(sources))
 	for _, s := range sources {
 		base := filepath.Base(s)
 		low := strings.ToLower(base)
@@ -328,7 +330,7 @@ func PlanUploadIn(ctx context.Context, c *sftp.Client, root *os.Root, sources []
 			p.Errors.Add(s, errSelectedLink)
 			continue
 		}
-		if err := w.up(c, parent, base, base, fi, 0); err != nil {
+		if err := w.up(c, parent, base, base, fi, 0, top); err != nil {
 			p.Close()
 			return nil, err
 		}
@@ -336,7 +338,66 @@ func PlanUploadIn(ctx context.Context, c *sftp.Client, root *os.Root, sources []
 	return p, nil
 }
 
-func (w *walker) up(c *sftp.Client, root *os.Root, inRoot, rel string, fi fs.FileInfo, depth int) error {
+// remoteDir is what the server holds in one folder, read once so the items
+// under it need no Lstat of their own. A nil *remoteDir means "ask".
+type remoteDir struct {
+	missing bool                   // the folder is not there, so nothing in it is
+	names   map[string]fs.FileInfo // ReadDir attrs are lstat-like, never through a link
+	lower   map[string]bool        // a case-insensitive server may match what names does not
+}
+
+func newRemoteDir(w *walker, c *sftp.Client, dir string) *remoteDir {
+	fis, err := c.ReadDirContext(w.ctx, dir)
+	if err != nil {
+		return nil // unreadable: fall back to one Lstat per child, as before
+	}
+	d := &remoteDir{names: map[string]fs.FileInfo{}, lower: map[string]bool{}}
+	for _, fi := range fis {
+		d.names[fi.Name()] = fi
+		d.lower[strings.ToLower(fi.Name())] = true
+	}
+	return d
+}
+
+// topDir reads dest once when many sources land in it; a few are cheaper to
+// ask about one by one than to list a possibly huge folder.
+func topDir(w *walker, c *sftp.Client, dest string, sources int) *remoteDir {
+	if sources <= 8 {
+		return nil
+	}
+	return newRemoteDir(w, c, dest)
+}
+
+// lstat answers what c.Lstat(full) would, from d when it can.
+func (d *remoteDir) lstat(c *sftp.Client, full string) (fs.FileInfo, error) {
+	if d == nil {
+		return c.Lstat(full)
+	}
+	if d.missing {
+		return nil, fs.ErrNotExist
+	}
+	name := path.Base(full)
+	if fi, ok := d.names[name]; ok {
+		return fi, nil
+	}
+	// A server may match names a byte compare misses: case-insensitively, or,
+	// for non-ASCII, after Unicode normalization or a fold ToLower lacks.
+	if d.lower[strings.ToLower(name)] || !isASCII(name) {
+		return c.Lstat(full)
+	}
+	return nil, fs.ErrNotExist
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *walker) up(c *sftp.Client, root *os.Root, inRoot, rel string, fi fs.FileInfo, depth int, rd *remoteDir) error {
 	if err := w.step(depth); err != nil {
 		return err
 	}
@@ -346,7 +407,7 @@ func (w *walker) up(c *sftp.Client, root *os.Root, inRoot, rel string, fi fs.Fil
 		return nil
 	}
 	it := item{rel: rel, src: inRoot, root: root, size: fi.Size(), mode: fi.Mode(), mtime: fi.ModTime()}
-	existing, rerr := c.Lstat(path.Join(p.dest, rel))
+	existing, rerr := rd.lstat(c, path.Join(p.dest, rel))
 	switch {
 	case fi.Mode()&fs.ModeSymlink != 0:
 		p.Links++
@@ -361,6 +422,10 @@ func (w *walker) up(c *sftp.Client, root *os.Root, inRoot, rel string, fi fs.Fil
 		it.dir = true
 		p.items = append(p.items, it)
 		p.Dirs++
+		kids := &remoteDir{missing: true}
+		if it.exists {
+			kids = newRemoteDir(w, c, path.Join(p.dest, rel))
+		}
 		f, err := root.Open(inRoot)
 		if err != nil {
 			p.Errors.Add(rel, bare(err))
@@ -378,7 +443,7 @@ func (w *walker) up(c *sftp.Client, root *os.Root, inRoot, rel string, fi fs.Fil
 				p.Errors.Add(path.Join(rel, de.Name()), bare(err))
 				continue
 			}
-			if err := w.up(c, root, filepath.Join(inRoot, de.Name()), path.Join(rel, de.Name()), cfi, depth+1); err != nil {
+			if err := w.up(c, root, filepath.Join(inRoot, de.Name()), path.Join(rel, de.Name()), cfi, depth+1, kids); err != nil {
 				return err
 			}
 		}
