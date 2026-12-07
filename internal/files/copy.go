@@ -248,7 +248,7 @@ dispatch:
 			var n int64
 			var err error
 			if p.Op == OpDownload {
-				n, err = p.download(wctx, c, it, overwrite && it.exists, prog)
+				n, err = p.download(wctx, c, it, overwrite && it.exists, split, prog)
 			} else {
 				n, err = p.upload(wctx, c, it, overwrite && it.exists, inPrivate, split, prog)
 			}
@@ -374,7 +374,7 @@ func (r *ctxReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func (p *Plan) download(ctx context.Context, c *sftp.Client, it item, replace bool, prog func(int64)) (int64, error) {
+func (p *Plan) download(ctx context.Context, c *sftp.Client, it item, replace bool, split chan struct{}, prog func(int64)) (int64, error) {
 	dir, name := path.Split(it.rel)
 	part := filepath.FromSlash(path.Join(dir, partName(name)))
 	final := filepath.FromSlash(it.rel)
@@ -383,12 +383,41 @@ func (p *Plan) download(ctx context.Context, c *sftp.Client, it item, replace bo
 		return 0, err
 	}
 	defer src.Close()
+	// An AI download (Check set) never splits: its scan wants one pass.
+	var orig fs.FileInfo
+	real := ""
+	// it.size is the planned size: a file that cannot split by it costs no stat.
+	if p.Channels != nil && p.Check == nil && it.size >= splitMinSize.Load() && (p.Extras == nil || p.Extras() >= 1) {
+		if fi, serr := src.Stat(); serr == nil && fi.Mode().IsRegular() && fi.Size() >= splitMinSize.Load() {
+			// Range workers reopen the source by its real path.
+			if r, rerr := c.RealPath(it.src); rerr == nil && path.IsAbs(r) {
+				orig, real = fi, r
+				select {
+				case split <- struct{}{}:
+					defer func() { <-split }()
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+			}
+		}
+	}
 	dst, err := p.local.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return 0, bare(err)
 	}
 	w := &ctxWriter{ctx: ctx, w: dst, prog: prog}
-	_, err = src.WriteTo(w)
+	if real != "" {
+		w.n, err = p.getRanges(ctx, src, orig, real, dst, prog)
+		// The ranges stop at the size seen at the start; a source that has
+		// changed size since would be committed cut or padded.
+		if err == nil {
+			if now, serr := src.Stat(); serr != nil || now.Size() != orig.Size() {
+				err = errSourceChanged
+			}
+		}
+	} else {
+		_, err = src.WriteTo(w)
+	}
 	if err == nil {
 		mode := downloadMode(it.mode)
 		if p.NoExec {
