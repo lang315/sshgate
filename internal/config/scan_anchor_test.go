@@ -1,0 +1,123 @@
+package config
+
+import (
+	"regexp"
+	"regexp/syntax"
+	"strings"
+	"testing"
+)
+
+// regexInstances returns strings that expr matches, one per alternative with
+// the shortest repeat counts, so a test can ask the prefilters about every
+// shape the pattern itself holds. A class gives all its runes when it has at
+// most 8, else one: the first of "0Aa_- !" it holds.
+func regexInstances(t *testing.T, expr string) []string {
+	t.Helper()
+	re, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var walk func(n *syntax.Regexp) []string
+	walk = func(n *syntax.Regexp) []string {
+		switch n.Op {
+		case syntax.OpLiteral:
+			return []string{string(n.Rune)}
+		case syntax.OpCharClass:
+			var all []string
+			count := 0
+			for i := 0; i < len(n.Rune); i += 2 {
+				count += int(n.Rune[i+1]-n.Rune[i]) + 1
+			}
+			if count <= 8 {
+				for i := 0; i < len(n.Rune); i += 2 {
+					for c := n.Rune[i]; c <= n.Rune[i+1]; c++ {
+						all = append(all, string(c))
+					}
+				}
+				return all
+			}
+			for _, c := range "0Aa_- !" {
+				for i := 0; i < len(n.Rune); i += 2 {
+					if n.Rune[i] <= c && c <= n.Rune[i+1] {
+						return []string{string(c)}
+					}
+				}
+			}
+			t.Fatalf("no pick for a class of %q", expr)
+		case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+			return []string{"a"}
+		case syntax.OpCapture:
+			return walk(n.Sub[0])
+		case syntax.OpPlus:
+			return walk(n.Sub[0])
+		case syntax.OpRepeat:
+			return []string{strings.Repeat(walk(n.Sub[0])[0], n.Min)}
+		case syntax.OpAlternate:
+			var all []string
+			for _, s := range n.Sub {
+				all = append(all, walk(s)...)
+			}
+			return all
+		case syntax.OpConcat:
+			acc := []string{""}
+			for _, s := range n.Sub {
+				var next []string
+				for _, a := range acc {
+					for _, b := range walk(s) {
+						next = append(next, a+b)
+					}
+				}
+				acc = next
+			}
+			return acc
+		}
+		return []string{""} // star, quest, empty match, anchors and \b
+	}
+	out := walk(re)
+	m := regexp.MustCompile(expr)
+	for _, in := range out {
+		if !m.MatchString(in) {
+			t.Fatalf("instance %q does not match %q", in, expr)
+		}
+	}
+	return out
+}
+
+// The hand-copied prefilter vocabulary must keep up with the patterns: a
+// prefix, header name, key word or PEM text added there without its anchor
+// here fails.
+func TestTokenAnchorsTrackTokenRe(t *testing.T) {
+	for _, in := range regexInstances(t, tokenRe.String()) {
+		if !mayHaveToken(in) {
+			t.Errorf("mayHaveToken misses %q", in)
+		}
+	}
+}
+
+func TestTextAnchorsTrackHeaderAndKvHead(t *testing.T) {
+	for _, expr := range []string{headerRe.String(), kvHead} {
+		for _, in := range regexInstances(t, expr) {
+			if !mayHaveText(in) {
+				t.Errorf("mayHaveText misses %q", in)
+			}
+		}
+	}
+}
+
+func TestPemAnchorTracksPemRegexps(t *testing.T) {
+	for _, re := range []*regexp.Regexp{pemRe, orphanEndRe, binPemRe} {
+		for _, in := range regexInstances(t, re.String()) {
+			if !strings.Contains(in, pemAnchor) {
+				t.Errorf("%q lacks %q", in, pemAnchor)
+			}
+		}
+	}
+}
+
+func TestMayHaveURLTracksUrlRe(t *testing.T) {
+	for _, in := range regexInstances(t, urlRe.String()) {
+		if !mayHaveURL(in) {
+			t.Errorf("mayHaveURL misses %q", in)
+		}
+	}
+}
