@@ -116,6 +116,7 @@ func regexVariants(t *testing.T, expr string) []string {
 					}
 				}
 			}
+			// few: just the three counts around min, the rest multiplies with siblings
 			return variants{rep(v.base, n.Min), all, all[:3], []string{rep(v.base, n.Min)}}
 		case syntax.OpAlternate:
 			out := variants{}
@@ -144,7 +145,7 @@ func regexVariants(t *testing.T, expr string) []string {
 						next = append(next, a+b)
 					}
 				}
-				out.alts = next[:min(len(next), 12)]
+				out.alts = next[:min(len(next), 12)] // 12 bounds the products of a long concat
 			}
 			join := func(i int, s string, j int, a string) string {
 				b := ""
@@ -176,7 +177,7 @@ func regexVariants(t *testing.T, expr string) []string {
 					}
 				}
 			}
-			out.few = out.all[:min(len(out.all), 16)]
+			out.few = out.all[:min(len(out.all), 16)] // 16 bounds the few of a parent
 			return out
 		}
 		return one("") // empty match, anchors and \b
@@ -257,4 +258,20 @@ func TestScanMatchesOracleOnPatternVariants(t *testing.T) {
 		t.Errorf("only %d of %d key+value strings count: the values do not pair", counted, paired)
 	}
 	t.Logf("kv pairing: %d of %d count", counted, paired)
+	// keyKind decides which keys count, which no pattern shows: its own words
+	// (the key word of kvHead may be only the last of them: "api_key").
+	var keys []string
+	for _, w := range []string{"pass", "password", "passwd", "passphrase", "pwd", "secret", "token", "auth", "apikey", "credential", "credentials", "authorization"} {
+		keys = append(keys, w, "my_"+w, "X-"+w)
+	}
+	for _, w := range []string{"api", "access", "private", "secret", "app", "encryption", "signing", "master", "session", "hmac"} {
+		keys = append(keys, w+"_key", w+"-key", w+".KEY")
+	}
+	for _, k := range keys {
+		for _, f := range []string{"%s=abc12345", "%s: abc12345", `"%s": "abc12345"`, "--%s abc12345", "%s\n", "%s abc12345"} {
+			in := strings.ReplaceAll(f, "%s", k)
+			check(in)
+			check("\n x " + in + "\n y")
+		}
+	}
 }

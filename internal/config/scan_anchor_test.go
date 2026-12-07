@@ -83,9 +83,7 @@ func regexInstances(t *testing.T, expr string) []string {
 	return out
 }
 
-// The hand-copied prefilter vocabulary must keep up with the patterns: a
-// prefix, header name, key word or PEM text added there without its anchor
-// here fails.
+// A prefix added to tokenRe without its tokenAnchors entry fails.
 func TestTokenAnchorsTrackTokenRe(t *testing.T) {
 	for _, in := range regexInstances(t, tokenRe.String()) {
 		if !mayHaveToken(in) {
@@ -94,16 +92,61 @@ func TestTokenAnchorsTrackTokenRe(t *testing.T) {
 	}
 }
 
-func TestTextAnchorsTrackHeaderAndKvHead(t *testing.T) {
-	for _, expr := range []string{headerRe.String(), kvHead} {
-		for _, in := range regexInstances(t, expr) {
-			if !mayHaveText(in) {
-				t.Errorf("mayHaveText misses %q", in)
+// candidateLines finds a key by kwAnchors, a header by hdrAnchors.
+func TestLineAnchorsTrackKvHeadAndHeaderRe(t *testing.T) {
+	has := func(in string, words []string) bool {
+		for _, w := range words {
+			if strings.Contains(strings.ToLower(in), w) {
+				return true
 			}
+		}
+		return false
+	}
+	for _, in := range regexInstances(t, kvHead) {
+		if !has(in, kwAnchors) {
+			t.Errorf("kwAnchors miss %q", in)
+		}
+	}
+	for _, in := range regexInstances(t, headerRe.String()) {
+		if !has(in, hdrAnchors) || candidateLines(in) == "" {
+			t.Errorf("hdrAnchors or candidateLines miss %q", in)
 		}
 	}
 }
 
+// clsKeyChar is a hand copy of kvHead's key character class, [a-z0-9_.-] under
+// (?i), for the bytes below 0x80 (needsFullPass sends the folds above to the full pass).
+func TestKeyCharTracksKvHead(t *testing.T) {
+	p, err := syntax.Parse(kvHead, syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	var walk func(*syntax.Regexp)
+	walk = func(n *syntax.Regexp) {
+		if n.Op == syntax.OpCharClass && len(n.Rune) > 8 { // not the quote and blank classes
+			found++
+			for b := 0; b < 128; b++ {
+				in := false
+				for i := 0; i < len(n.Rune); i += 2 {
+					in = in || n.Rune[i] <= rune(b) && rune(b) <= n.Rune[i+1]
+				}
+				if in != clsKeyChar[b] {
+					t.Errorf("byte %#x: kvHead class %v, clsKeyChar %v", b, in, clsKeyChar[b])
+				}
+			}
+		}
+		for _, s := range n.Sub {
+			walk(s)
+		}
+	}
+	walk(p)
+	if found != 2 {
+		t.Fatalf("found %d key classes in kvHead, want 2: update this test", found)
+	}
+}
+
+// Every PEM regexp match holds pemAnchor, which gates the full pass.
 func TestPemAnchorTracksPemRegexps(t *testing.T) {
 	for _, re := range []*regexp.Regexp{pemRe, orphanEndRe, binPemRe} {
 		for _, in := range regexInstances(t, re.String()) {
@@ -114,6 +157,7 @@ func TestPemAnchorTracksPemRegexps(t *testing.T) {
 	}
 }
 
+// A shape urlRe accepts that mayHaveURL rejects fails.
 func TestMayHaveURLTracksUrlRe(t *testing.T) {
 	for _, in := range regexInstances(t, urlRe.String()) {
 		if !mayHaveURL(in) {
