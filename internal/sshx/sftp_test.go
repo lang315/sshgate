@@ -37,12 +37,12 @@ func TestManagerSFTPSharedAndFresh(t *testing.T) {
 	if home, err := a.RealPath("."); err != nil || home != "/home" {
 		t.Fatalf("home %q %v", home, err)
 	}
-	j, err := m.NewSFTP()
+	j, _, err := m.NewSFTPOn()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if j == a {
-		t.Fatal("NewSFTP returned the shared client")
+		t.Fatal("NewSFTPOn returned the shared client")
 	}
 	j.Close()
 	if _, err := a.Getwd(); err != nil {
@@ -55,7 +55,7 @@ func TestManagerSFTPNoSubsystem(t *testing.T) {
 	if _, err := m.SFTP(); !errors.Is(err, ErrNoSFTP) {
 		t.Fatalf("err %v, want ErrNoSFTP", err)
 	}
-	if _, err := m.NewSFTP(); !errors.Is(err, ErrNoSFTP) {
+	if _, _, err := m.NewSFTPOn(); !errors.Is(err, ErrNoSFTP) {
 		t.Fatalf("err %v, want ErrNoSFTP", err)
 	}
 }

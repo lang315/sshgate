@@ -12,7 +12,7 @@ import (
 )
 
 // revealHide is how long a shown secret stays on screen.
-const revealHide = 15 * time.Second
+const revealHide = time.Minute
 
 // revealState is the Show dialog for one saved secret of the open host
 // (spec 2026-11-22-reveal-secret-design.md), then the value it got, shown

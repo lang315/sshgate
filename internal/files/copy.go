@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/pkg/sftp"
 )
@@ -52,17 +53,6 @@ func hasPosixRename(c *sftp.Client) bool {
 	return ok
 }
 
-// under reports whether rel names something inside one of dirs, folders
-// whose creation failed this run, so nothing under them is written.
-func under(rel string, dirs []string) bool {
-	for _, d := range dirs {
-		if rel == d || strings.HasPrefix(rel, d+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 // Run carries out the plan once. overwrite applies to files that existed at
 // plan time; nothing else is ever replaced.
 func (p *Plan) Run(ctx context.Context, c *sftp.Client, overwrite bool, progress Progress) Result {
@@ -79,85 +69,235 @@ func (p *Plan) Run(ctx context.Context, c *sftp.Client, overwrite bool, progress
 	return r
 }
 
+// fileWorkers is how many files of one transfer are in flight at once.
+const fileWorkers = 32 // 100 small files at 100 ms RTT: 4 → 3.9, 8 → 6.3, 16 → 8.8, 32 → 11.7, 64 → 12.9 files/s
+
+// dirState tells the items under a folder when it is ready: done is closed
+// once the folder is made (made: by this run, so private until the end) or
+// has failed. failed and made are written before done closes and read only
+// after it.
+type dirState struct {
+	done   chan struct{}
+	failed bool
+	made   bool
+}
+
+// outcome is what became of one plan item; the run folds them in item order,
+// so results do not depend on which worker finished first.
+type outcome struct {
+	set     bool // decided; an item never decided ends the fold
+	skipped bool
+	file    bool // a file that was copied or tried
+	n       int64
+	err     error
+	fatal   bool
+	aborted bool // cut short by a cancel; the serial loop would not have recorded it
+}
+
 func (p *Plan) runCopy(ctx context.Context, c *sftp.Client, overwrite bool, progress Progress, r *Result) {
-	var done int64
-	var made []item              // folders this run created; their final mode is set last
-	private := map[string]bool{} // their paths: 0700 until then, so nothing staged in them
-	var failedDirs []string      // folders whose mkdir failed; nothing under them is written
+	// sem bounds every in-flight worker: files, folders being made, and the
+	// final folder modes.
+	sem := make(chan struct{}, fileWorkers)
+	// split lets one split file at a time use the extra channels.
+	split := make(chan struct{}, 1)
+	created := make([]bool, len(p.items)) // folders this run made; their final mode is set last
+	dirs := map[string]*dirState{}        // by path; read only by the dispatching goroutine
 	// A no-replace server would fail every conflicting upload at commit time
 	// anyway; check once so those files are never sent just to fail.
 	noReplace := p.Op == OpUpload && overwrite && !hasPosixRename(c)
 	defer func() {
-		for i := len(made) - 1; i >= 0; i-- {
-			p.setDirMode(c, made[i])
+		// Deepest first, so a restrictive mode on a folder never blocks its
+		// children; the folders of one depth are independent, so each level
+		// runs in parallel. Every worker is done by now (wg.Wait below), so
+		// no file is still being written into any of them.
+		levels := map[int][]item{}
+		deepest := 0
+		for i, it := range p.items {
+			if created[i] {
+				d := strings.Count(it.rel, "/")
+				levels[d] = append(levels[d], it)
+				deepest = max(deepest, d)
+			}
+		}
+		for d := deepest; d >= 0; d-- {
+			var lw sync.WaitGroup
+			for _, it := range levels[d] {
+				sem <- struct{}{}
+				lw.Add(1)
+				go func() {
+					defer lw.Done()
+					defer func() { <-sem }()
+					p.setDirMode(c, it)
+				}()
+			}
+			lw.Wait()
 		}
 	}()
-	for _, it := range p.items {
-		if ctx.Err() != nil {
-			return
+	// A fatal error cancels the siblings in flight through wctx.
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex // keeps progress totals in step with the callbacks
+	var total int64
+	out := make([]outcome, len(p.items))
+	var wg sync.WaitGroup
+	// every worker is done before the deferred folder modes run
+	defer wg.Wait()
+	// waitParent blocks until the item's folder is made or has failed, and
+	// reports the outcome that ends the item early, if any: a cancel, or a
+	// folder that could not be made.
+	waitParent := func(parent *dirState) (outcome, bool) {
+		if parent != nil {
+			select {
+			case <-parent.done:
+			case <-wctx.Done():
+			}
 		}
-		if under(it.rel, failedDirs) {
-			r.Errors.Add(it.rel, errParentMissing)
-			continue
+		switch {
+		case wctx.Err() != nil:
+			return outcome{set: true, aborted: true}, true
+		case parent != nil && parent.failed:
+			return outcome{set: true, err: errParentMissing}, true
 		}
+		return outcome{}, false
+	}
+dispatch:
+	for i, it := range p.items {
+		if wctx.Err() != nil {
+			break
+		}
+		o := &out[i]
+		parent := dirs[path.Dir(it.rel)]
 		if it.dir {
+			st := &dirState{done: make(chan struct{})}
+			dirs[it.rel] = st
 			if it.exists {
+				o.set = true
+				close(st.done)
 				continue
 			}
-			if err := p.mkdir(c, it.rel); err != nil {
-				if isFatal(err) {
-					r.Fatal = err
+			select {
+			case sem <- struct{}{}:
+			case <-wctx.Done():
+				break dispatch
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				defer close(st.done)
+				if early, stop := waitParent(parent); stop {
+					*o, st.failed = early, true
 					return
 				}
-				r.Errors.Add(it.rel, err)
-				failedDirs = append(failedDirs, it.rel)
-				continue
-			}
-			made = append(made, it)
-			private[it.rel] = true
+				if err := p.mkdir(c, it.rel); err != nil {
+					*o = outcome{set: true, err: err}
+					st.failed = true
+					// as for files: a mkdir the cancel's force-close cut short is
+					// aborted, not a lost connection
+					switch {
+					case ctx.Err() != nil:
+						o.aborted = true
+					case isFatal(err):
+						o.fatal = true
+						cancel()
+					case wctx.Err() != nil:
+						o.aborted = true
+					}
+					return
+				}
+				*o = outcome{set: true}
+				st.made = true
+				created[i] = true
+			}()
 			continue
 		}
 		if it.exists {
 			if !overwrite {
-				r.Skipped++
+				*o = outcome{set: true, skipped: true}
 				continue
 			}
 			if noReplace {
-				r.Errors.Add(it.rel, errNoReplace)
+				*o = outcome{set: true, err: errNoReplace}
 				continue
 			}
 		}
-		base := done
-		prog := func(n int64) { progress(it.rel, base+n, p.Bytes) }
-		var n int64
-		var err error
-		if p.Op == OpDownload {
-			n, err = p.download(ctx, c, it, overwrite && it.exists, prog)
-		} else {
-			n, err = p.upload(ctx, c, it, overwrite && it.exists, private[path.Dir(it.rel)], prog)
+		select {
+		case sem <- struct{}{}:
+		case <-wctx.Done():
+			break dispatch
 		}
-		done += n
-		if err != nil {
-			if ctx.Err() != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if early, stop := waitParent(parent); stop {
+				*o = early
 				return
 			}
-			if isFatal(err) {
-				r.Fatal = err
+			inPrivate := parent != nil && parent.made
+			var last int64 // this file's bytes so far; callbacks may arrive out of order
+			prog := func(n int64) {
+				mu.Lock()
+				defer mu.Unlock()
+				if n > last {
+					total += n - last
+					last = n
+					progress(it.rel, total, p.Bytes)
+				}
+			}
+			var n int64
+			var err error
+			if p.Op == OpDownload {
+				n, err = p.download(wctx, c, it, overwrite && it.exists, split, prog)
+			} else {
+				n, err = p.upload(wctx, c, it, overwrite && it.exists, inPrivate, split, prog)
+			}
+			*o = outcome{set: true, file: true, n: n, err: err}
+			if err == nil {
 				return
 			}
+			switch {
+			case ctx.Err() != nil:
+				o.aborted = true
+			case isFatal(err):
+				o.fatal = true
+				cancel()
+			case wctx.Err() != nil: // a sibling went fatal; the serial loop never started this file
+				o.aborted = true
+			}
+		}()
+	}
+	wg.Wait()
+	// Items are dispatched in order, so the undecided ones are a tail. Every
+	// decided one is folded, even past a fatal or an aborted sibling: a file
+	// that committed before the failure must still count (the audit's ground
+	// truth). The first fatal in item order is the run's.
+	for i, o := range out {
+		if !o.set {
+			break
+		}
+		switch {
+		case o.aborted:
+		case o.skipped:
+			r.Skipped++
+		case o.fatal:
+			if r.Fatal == nil {
+				r.Fatal = o.err
+			}
+		case o.err != nil:
 			var re *refusedError
-			if errors.As(err, &re) {
+			if errors.As(o.err, &re) {
 				r.RefusedCount++
 				if len(r.Refused) < MaxErrors {
-					r.Refused = append(r.Refused, Refusal{Path: it.rel, Kinds: re.kinds})
+					r.Refused = append(r.Refused, Refusal{Path: p.items[i].rel, Kinds: re.kinds})
 				}
 				continue
 			}
-			r.Errors.Add(it.rel, err)
-			continue
+			r.Errors.Add(p.items[i].rel, o.err)
+		case o.file:
+			r.Copied++
+			r.Bytes += o.n
 		}
-		r.Copied++
-		r.Bytes += n
 	}
 }
 
@@ -234,7 +374,7 @@ func (r *ctxReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func (p *Plan) download(ctx context.Context, c *sftp.Client, it item, replace bool, prog func(int64)) (int64, error) {
+func (p *Plan) download(ctx context.Context, c *sftp.Client, it item, replace bool, split chan struct{}, prog func(int64)) (int64, error) {
 	dir, name := path.Split(it.rel)
 	part := filepath.FromSlash(path.Join(dir, partName(name)))
 	final := filepath.FromSlash(it.rel)
@@ -243,12 +383,41 @@ func (p *Plan) download(ctx context.Context, c *sftp.Client, it item, replace bo
 		return 0, err
 	}
 	defer src.Close()
+	// An AI download (Check set) never splits: its scan wants one pass.
+	var orig fs.FileInfo
+	real := ""
+	// it.size is the planned size: a file that cannot split by it costs no stat.
+	if p.Channels != nil && p.Check == nil && it.size >= splitMinSize.Load() && (p.Extras == nil || p.Extras() >= 1) {
+		if fi, serr := src.Stat(); serr == nil && fi.Mode().IsRegular() && fi.Size() >= splitMinSize.Load() {
+			// Range workers reopen the source by its real path.
+			if r, rerr := c.RealPath(it.src); rerr == nil && path.IsAbs(r) {
+				orig, real = fi, r
+				select {
+				case split <- struct{}{}:
+					defer func() { <-split }()
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+			}
+		}
+	}
 	dst, err := p.local.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return 0, bare(err)
 	}
 	w := &ctxWriter{ctx: ctx, w: dst, prog: prog}
-	_, err = src.WriteTo(w)
+	if real != "" {
+		w.n, err = p.getRanges(ctx, src, orig, real, dst, prog)
+		// The ranges stop at the size seen at the start; a source that has
+		// changed size since would be committed cut or padded.
+		if err == nil {
+			if now, serr := src.Stat(); serr != nil || now.Size() != orig.Size() {
+				err = errSourceChanged
+			}
+		}
+	} else {
+		_, err = src.WriteTo(w)
+	}
 	if err == nil {
 		mode := downloadMode(it.mode)
 		if p.NoExec {
@@ -313,7 +482,7 @@ func commitLocal(root *os.Root, part, final string, replace bool) error {
 	return root.Rename(part, final)
 }
 
-func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inPrivate bool, prog func(int64)) (int64, error) {
+func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inPrivate bool, split chan struct{}, prog func(int64)) (int64, error) {
 	final := path.Join(p.dest, it.rel)
 	part := path.Join(path.Dir(final), partName(path.Base(final)))
 	// it.root.Open follows an in-root symlink; a source swapped for one after
@@ -330,9 +499,11 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 		return 0, bare(err)
 	}
 	defer src.Close()
-	if st, err := src.Stat(); err != nil || !st.Mode().IsRegular() || !os.SameFile(lfi, st) {
+	st, err := src.Stat()
+	if err != nil || !st.Mode().IsRegular() || !os.SameFile(lfi, st) {
 		return 0, errNotRegular
 	}
+	splitting := p.Channels != nil && st.Size() >= splitMinSize.Load() && (p.Extras == nil || p.Extras() >= 1)
 	// pkg/sftp v1.13.11 has no create-with-attributes open: the server creates
 	// the part file at its own default mode, and a chmod cannot revoke an fd
 	// another user opens before it. So the part file is created only inside
@@ -368,8 +539,44 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 			return 0, err
 		}
 	}
-	r := &ctxReader{ctx: ctx, r: src, prog: prog}
-	_, err = dst.ReadFromWithConcurrency(r, 64)
+	var sent int64
+	// Range workers reopen the part file by its real path; see safeRealDir.
+	splitPart := ""
+	if splitting && !exposed {
+		if fi, serr := dst.Stat(); serr == nil {
+			if fst, ok := fi.Sys().(*sftp.FileStat); ok {
+				if real, ok := safeRealDir(c, path.Dir(part), fst.UID); ok {
+					splitPart = path.Join(real, path.Base(part))
+				}
+			}
+		}
+	}
+	if splitPart != "" {
+		// The next file that splits waits for the transfer's one split slot
+		// (a pool slot is held meanwhile); a file that does not split never does.
+		select {
+		case split <- struct{}{}:
+			defer func() { <-split }()
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
+		// cancelled while waiting for the split slot
+	} else if splitPart != "" {
+		sent, err = p.putRanges(ctx, dst, splitPart, src, st.Size(), prog)
+		// The ranges stop at the size seen at the start; a source that has
+		// grown since would be committed without its tail.
+		if err == nil {
+			if now, serr := src.Stat(); serr != nil || now.Size() != st.Size() {
+				err = errSourceChanged
+			}
+		}
+	} else {
+		r := &ctxReader{ctx: ctx, r: src, prog: prog}
+		_, err = dst.ReadFromWithConcurrency(r, 64)
+		sent = r.n
+	}
 	if err == nil {
 		err = dst.Chmod(uploadMode(it.mode))
 	}
@@ -384,9 +591,9 @@ func (p *Plan) upload(ctx context.Context, c *sftp.Client, it item, replace, inP
 	}
 	if err != nil {
 		c.Remove(part)
-		return r.n, bare(err)
+		return sent, bare(err)
 	}
-	return r.n, nil
+	return sent, nil
 }
 
 func commitRemote(c *sftp.Client, part, final string, replace bool) error {

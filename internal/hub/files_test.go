@@ -63,18 +63,30 @@ func filesHub(t *testing.T) filesFixture {
 // skipping everything else.
 func waitNote(t *testing.T, notes chan note, method, id string) map[string]any {
 	t.Helper()
-	deadline := time.After(10 * time.Second)
+	return waitNoteFor(t, notes, method, id, 10*time.Second, false)
+}
+
+// waitNoteFor waits up to limit for a notification. With stopOnDone, a
+// files.done for the same id ends the wait with a failure (a failed plan sends
+// only files.done, so waiting for files.planned would block for the whole limit).
+func waitNoteFor(t *testing.T, notes chan note, method, id string, limit time.Duration, stopOnDone bool) map[string]any {
+	t.Helper()
+	deadline := time.After(limit)
 	for {
 		select {
 		case n := <-notes:
-			if n.method != method {
+			if n.method != method && !(stopOnDone && n.method == "files.done") {
 				continue
 			}
 			var p map[string]any
 			json.Unmarshal(n.params, &p)
-			if p["id"] == id {
-				return p
+			if p["id"] != id {
+				continue
 			}
+			if n.method != method {
+				t.Fatalf("files.done before %s for %s: %v", method, id, p)
+			}
+			return p
 		case <-deadline:
 			t.Fatalf("no %s for %s", method, id)
 		}

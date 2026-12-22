@@ -119,6 +119,25 @@ func TestPlanUpload(t *testing.T) {
 	}
 }
 
+// A remote name that differs only in Unicode normalization must be judged as
+// the server's own Lstat judges it (APFS matches it, ext4 does not).
+func TestPlanUploadNormalizationMatchesLstat(t *testing.T) {
+	c, _, root := remote(t)
+	nfc, nfd := "café", "café"
+	src := filepath.Join(t.TempDir(), "proj")
+	write(t, filepath.Join(src, nfc), "new", 0o644)
+	write(t, filepath.Join(root, "home", "proj", nfd), "old", 0o644)
+	_, lerr := c.Lstat("/home/proj/" + nfc)
+	p, err := PlanUpload(context.Background(), c, []string{src}, "/home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if want := map[bool]int{true: 1, false: 0}[lerr == nil]; p.Conflicts != want {
+		t.Fatalf("conflicts %d, want %d (server Lstat err %v)", p.Conflicts, want, lerr)
+	}
+}
+
 func TestPlanUploadSelectedLinkIsFollowedOnce(t *testing.T) {
 	c, _, _ := remote(t)
 	dir := t.TempDir()

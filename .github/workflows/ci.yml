@@ -41,6 +41,8 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # a hung step once held a macOS runner for the 6 h default; a full run takes about 30 min
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: app
@@ -53,6 +55,7 @@ jobs:
           cache-dependency-path: app/go.sum
       - name: Build libghostty-vt from source (macOS)
         if: runner.os == 'macOS'
+        timeout-minutes: 30
         run: |
           start=$(date +%s)
           ../scripts/build-ghostty-vt.sh build/natives | tee /tmp/ghostty.log

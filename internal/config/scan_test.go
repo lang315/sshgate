@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -81,5 +82,28 @@ func TestScanSecretsOverlapNULNotBinary(t *testing.T) {
 	got, err := ScanSecrets(NewRedactor(), &b)
 	if err != nil || got["password"] != 1 {
 		t.Fatalf("got %v %v", got, err)
+	}
+}
+
+// scanSecrets answers a read error only after every earlier window was clean:
+// a hit in a window read before the error wins, whatever its size.
+func TestScanSecretsReadErrorOrdering(t *testing.T) {
+	boom := errors.New("boom")
+	const w, o = 16, 4
+	clean := strings.Repeat("x", w)
+	cases := []struct {
+		name, in string
+		hit      bool
+	}{
+		{"clean window then error", clean, false},
+		{"hit window then error", vaultSec + strings.Repeat("x", w-len(vaultSec)), true},
+		{"hit in the last partial window", clean + vaultSec, true},
+	}
+	for _, c := range cases {
+		rd := io.MultiReader(strings.NewReader(c.in), iotest.ErrReader(boom))
+		got, err := scanSecrets(NewRedactor(vaultSec), rd, w, o)
+		if c.hit && (got["secret"] != 1 || err != nil) || !c.hit && (got != nil || !errors.Is(err, boom)) {
+			t.Errorf("%s: got %v %v", c.name, got, err)
+		}
 	}
 }
