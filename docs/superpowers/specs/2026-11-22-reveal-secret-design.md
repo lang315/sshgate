@@ -60,7 +60,7 @@ Protocol 16 (`ProtocolVersion` in `idle.go`, the app's constant with it).
 
 - Host editor (`view/editor.go`): next to each secret field that shows the `saved` placeholder, a `Show` button. It is absent for a field with nothing saved and for a new host.
 - Click opens a small dialog, shaped like the unlock screen (my call): a master password field (Enter submits; the field is cleared when the dialog closes), Cancel, and, when Touch ID is on, a `Use Touch ID` button. With Touch ID on, the dialog asks Touch ID once by itself when it opens. Cancelling the Touch ID prompt (exit 2; the helper has no system fallback button) leaves the dialog open with the password field, as a cancel at unlock leaves the typed field. Touch ID reset or not usable: the dialog shows why and stays open for the password.
-- The value appears as read-only text under the field, never in the input (the input stays empty, which means "keep"). It hides after 15 s (my call), and at once on lock, on leaving or saving the editor, and on a hub restart.
+- The value appears as read-only text under the field, never in the input (the input stays empty, which means "keep"). It hides after 1 minute (the user's call; 15 s at first), and at once on lock, on leaving or saving the editor, and on a hub restart.
 - The editor hint becomes `Leave a field empty to keep it.`
 - Errors are shown as the hub sends them; `wrong master password` from the typed dialog keeps the dialog open.
 
@@ -71,7 +71,7 @@ Cancelling the dialog closes a Touch ID sheet still up. Once the sheet has been 
 ## Tests
 
 - Hub: shows each field with the right password; `wrong master password` and a `secretRevealDenied` record; locked, soft-locked and no-vault refusals; unknown server and empty field; strict params; a KDF change during the derive; the record never holds the value or password (grep the audit file for both); the MCP door has no `servers.reveal` (method not found).
-- App: Touch ID path with `touchid/testdata/fake-touchid.sh` (a `reveal` verb), stale password deletes `touchid.json`; typed path; the value hides after 15 s (`tt.Advance`) and on lock; the input stays empty.
+- App: Touch ID path with `touchid/testdata/fake-touchid.sh` (a `reveal` verb), stale password deletes `touchid.json`; typed path; the value hides after 1 minute (`tt.Advance`) and on lock; the input stays empty.
 
 ## Left to the builder
 
