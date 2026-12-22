@@ -80,6 +80,10 @@ func FormatExec(res sshx.ExecResult, red *config.Redactor) string {
 	return layoutExec(res.ExitCode, stdout, stderr, counts)
 }
 
+// SentToTabText is the hub's whole stdout, with exit code 0, for an exec the
+// human sent to their terminal: the command did not run here.
+const SentToTabText = "User chose to run this in their terminal; no output captured"
+
 // layoutExec lays out exit code + stdout/stderr sections, and ends with the
 // redaction note when redacted counts anything. It does no redaction and no
 // capping: callers that already have redacted/capped text (e.g. the bridge,

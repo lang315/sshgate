@@ -2,7 +2,7 @@
 
 ## What this is
 
-`sshgate`: a single Go binary, three modes. `sshgate --host=...` is a standalone MCP stdio server exposing `exec`, `sudo-exec`, and `list-servers` over one CLI-configured connection; it never touches the on-disk vault. Without `--host`, `sshgate` is a stateless bridge that forwards those three tools plus `upload` and `download` (five), and offers `git-push` built on two of them, over stdio to `sshgate hub`, a separate process that owns the vault, the SSH connections, and an approval `broker` that blocks every AI-issued command on a human decision by default, unless the AI-issued command's host has an auto-allow grant (plain exec by default, or sudo-exec and root hosts with a per-host opt-in); the native mygo app in `app/` is the UI-door client, on macOS only (installed in `/Applications`); Windows and Linux have no desktop app (plan `2026-11-02-retire-electron.md`); `sshgate hub --cli` is a terminal stand-in for the same role, for headless use. `sshgate inbound <name>` is the forced command of an Inbound SSH `authorized_keys` line, run by sshd and never by hand. `sshgate web` only fails with a pointer to the app; there is no browser config UI.
+`sshgate`: a single Go binary, three modes. `sshgate --host=...` is a standalone MCP stdio server exposing `exec`, `sudo-exec`, and `list-servers` over one CLI-configured connection; it never touches the on-disk vault. Without `--host`, `sshgate` is a stateless bridge that forwards those three tools plus `upload` and `download` (five), and offers `git-push` and `run-ci` built on two of them, over stdio to `sshgate hub`, a separate process that owns the vault, the SSH connections, and an approval `broker` that blocks every AI-issued command on a human decision by default, unless the AI-issued command's host has an auto-allow grant (plain exec by default, or sudo-exec and root hosts with a per-host opt-in); the native mygo app in `app/` is the UI-door client, on macOS only (installed in `/Applications`); Windows and Linux have no desktop app (plan `2026-11-02-retire-electron.md`); `sshgate hub --cli` is a terminal stand-in for the same role, for headless use. `sshgate inbound <name>` is the forced command of an Inbound SSH `authorized_keys` line, run by sshd and never by hand. `sshgate web` only fails with a pointer to the app; there is no browser config UI.
 
 ## Commands
 
@@ -27,7 +27,7 @@ Opt-in live tests, the redaction goldens, the icon and Touch ID helper scripts, 
 `cmd/sshgate/main.go` routes on the first argument: `hub` goes to `runHub` (`hub.go`), `web` fails with a removal message, `version`/`--version` prints `sshgate <mcpserver.Version>` ("dev" unless set with `-ldflags -X`; it is also the version both MCP servers report), and anything else starts `runMCP` — standalone with `--host`, or a bridge to the hub without it. The hub reads the store at `~/.config/sshgate/servers.json`.
 
 Each area has a rule file that loads by itself when Claude reads or edits a file it covers. Read it first when you inspect the area another way (Bash, grep, a subagent):
-- the UI and MCP doors, the bridge, `git-push`, `Hub.Unlock`: `.claude/rules/hub-doors.md`
+- the UI and MCP doors, the bridge, `git-push`, `run-ci`, `Hub.Unlock`: `.claude/rules/hub-doors.md`
 - `Hub.Exec` order, the broker, redaction and the output cap: `.claude/rules/hub-exec.md`
 - AI `upload`/`download` (`Hub.Transfer`): `.claude/rules/ai-transfer.md`
 - auto-allow grants, soft lock, the soft-lock limit: `.claude/rules/auto-allow.md`

@@ -27,7 +27,7 @@ type bridgeExecInput struct {
 	Server      string `json:"server" jsonschema:"connection name from list-servers"`
 	Command     string `json:"command" jsonschema:"shell command to execute; requires human approval in the app"`
 	Description string `json:"description,omitempty" jsonschema:"one sentence on what the command does and why; shown to the approver next to the command (marked unverified) and recorded in the audit log, never executed; at most 500 bytes, no control characters"`
-	TimeoutSec  int    `json:"timeoutSec,omitempty" jsonschema:"execution timeout in seconds, 1-600, default 60"`
+	TimeoutSec  int    `json:"timeoutSec,omitempty" jsonschema:"execution timeout in seconds, 1-3600, default 60"`
 	Stdin       string `json:"stdin,omitempty" jsonschema:"text piped to the command's standard input, shown in full to the approver and recorded in the audit log; use it to write files (cat > path) or apply a unified diff (git apply); at most 256 KiB; newlines, tabs and carriage returns allowed, other control characters rejected"`
 }
 
@@ -37,15 +37,16 @@ type bridgeSudoInput struct {
 	Server      string `json:"server" jsonschema:"connection name from list-servers"`
 	Command     string `json:"command" jsonschema:"shell command to execute; requires human approval in the app"`
 	Description string `json:"description,omitempty" jsonschema:"one sentence on what the command does and why; shown to the approver next to the command (marked unverified) and recorded in the audit log, never executed; at most 500 bytes, no control characters"`
-	TimeoutSec  int    `json:"timeoutSec,omitempty" jsonschema:"execution timeout in seconds, 1-600, default 60"`
+	TimeoutSec  int    `json:"timeoutSec,omitempty" jsonschema:"execution timeout in seconds, 1-3600, default 60"`
 }
 
 // execOut is the MCP door's answer to exec, sudoExec and execStdin.
 type execOut struct {
-	ExitCode int            `json:"exitCode"`
-	Stdout   string         `json:"stdout"`
-	Stderr   string         `json:"stderr"`
-	Redacted map[string]int `json:"redacted"`
+	ExitCode   int            `json:"exitCode"`
+	Stdout     string         `json:"stdout"`
+	Stderr     string         `json:"stderr"`
+	Redacted   map[string]int `json:"redacted"`
+	DurationMs int64          `json:"durationMs"`
 }
 
 func clientName(req *mcp.CallToolRequest) string {
@@ -203,24 +204,60 @@ func layoutTransfer(op string, r transferOut) string {
 	return b.String()
 }
 
+const transferOld = "The running sshgate app is older than this bridge and does not support file transfer; restart the app"
+
+// bridgeDoor makes door calls, each on a fresh connection.
+type bridgeDoor struct {
+	dial func(ctx context.Context) (net.Conn, error)
+}
+
+func (d bridgeDoor) with(ctx context.Context, fn func(c *rpc.Client) (*mcp.CallToolResult, error)) (*mcp.CallToolResult, error) {
+	conn, err := d.dial(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sshgate bridge: dial hub:", err)
+		return textErr(hubDownMsg), nil
+	}
+	defer conn.Close()
+	return fn(rpc.NewClient(conn, conn, nil))
+}
+
+// sendBundle uploads b, a file under root, into dest; nil means it arrived.
+func (d bridgeDoor) sendBundle(ctx context.Context, req *mcp.CallToolRequest, server, root string, b gitBundle, dest, description string, timeoutSec int) *mcp.CallToolResult {
+	res, _ := d.with(ctx, func(c *rpc.Client) (*mcp.CallToolResult, error) {
+		var out transferOut
+		if r := callHub(ctx, req, c, "upload", map[string]any{"requestId": randID(), "client": clientName(req), "server": server,
+			"root": root, "local": []string{b.Rel}, "remote": []string{dest}, "overwrite": true,
+			"description": description, "timeoutSec": timeoutSec}, &out, transferOld); r != nil {
+			return r, nil
+		}
+		if out.Files != 1 || out.ErrorCount != 0 {
+			return textErr(layoutTransfer("upload", out)), nil
+		}
+		return nil, nil
+	})
+	return res
+}
+
+// exec runs one command; a nil result means it ran and out is filled.
+func (d bridgeDoor) exec(ctx context.Context, req *mcp.CallToolRequest, server, command, description string, timeoutSec int) (out execOut, res *mcp.CallToolResult) {
+	res, _ = d.with(ctx, func(c *rpc.Client) (*mcp.CallToolResult, error) {
+		return callHub(ctx, req, c, "exec", map[string]any{"requestId": randID(), "client": clientName(req), "server": server,
+			"command": command, "description": description, "timeoutSec": timeoutSec}, &out, ""), nil
+	})
+	return out, res
+}
+
 // BuildBridgeServer forwards the AI tools to the hub's MCP door over a
 // connection dial supplies. The bridge holds no secrets and no policy; the hub
 // is the single policy point. Each door call dials fresh, so the bridge itself
-// is stateless. git-push is the one tool with local work: read-only git plus
-// git bundle create into a temporary folder it removes, then an ordinary
-// upload and exec the hub decides and audits.
+// is stateless. git-push and run-ci are the tools with local work: read-only
+// git plus git bundle create into a temporary folder they remove, then ordinary
+// uploads and execs the hub decides and audits.
 func BuildBridgeServer(dial func(ctx context.Context) (net.Conn, error)) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "sshgate", Version: Version}, nil)
 
-	withHub := func(ctx context.Context, fn func(c *rpc.Client) (*mcp.CallToolResult, error)) (*mcp.CallToolResult, error) {
-		conn, err := dial(ctx)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "sshgate bridge: dial hub:", err)
-			return textErr(hubDownMsg), nil
-		}
-		defer conn.Close()
-		return fn(rpc.NewClient(conn, conn, nil))
-	}
+	door := bridgeDoor{dial}
+	withHub := door.with
 
 	execTool := func(method string) func(context.Context, *mcp.CallToolRequest, bridgeExecInput) (*mcp.CallToolResult, any, error) {
 		return func(ctx context.Context, req *mcp.CallToolRequest, in bridgeExecInput) (*mcp.CallToolResult, any, error) {
@@ -273,7 +310,6 @@ func BuildBridgeServer(dial func(ctx context.Context) (net.Conn, error)) *mcp.Se
 		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeSudoInput) (*mcp.CallToolResult, any, error) {
 			return sudoExec(ctx, req, bridgeExecInput{Server: in.Server, Command: in.Command, Description: in.Description, TimeoutSec: in.TimeoutSec})
 		})
-	const transferOld = "The running sshgate app is older than this bridge and does not support file transfer; restart the app"
 	transfer := func(ctx context.Context, req *mcp.CallToolRequest, op, server, description string, overwrite bool, timeoutSec int, paths map[string]any) (*mcp.CallToolResult, any, error) {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -324,30 +360,18 @@ func BuildBridgeServer(dial func(ctx context.Context) (net.Conn, error)) *mcp.Se
 			}
 			defer cleanup()
 			plan := planGitPush(in.Remote, b.Branch, in.Create)
-			res, err := withHub(ctx, func(c *rpc.Client) (*mcp.CallToolResult, error) {
-				var out transferOut
-				if r := callHub(ctx, req, c, "upload", map[string]any{"requestId": randID(), "client": clientName(req), "server": in.Server,
-					"root": wd, "local": []string{b.Rel}, "remote": []string{plan.Dest}, "overwrite": true,
-					"description": "git-push 1/2: " + in.Description, "timeoutSec": in.TimeoutSec}, &out, transferOld); r != nil {
-					return r, nil
-				}
-				if out.Files != 1 || out.ErrorCount != 0 {
-					return textErr(layoutTransfer("upload", out)), nil
-				}
-				return nil, nil
-			})
-			if res != nil || err != nil {
-				return res, nil, err
+			if r := door.sendBundle(ctx, req, in.Server, wd, b, plan.Dest, "git-push 1/2: "+in.Description, in.TimeoutSec); r != nil {
+				return r, nil, nil
 			}
-			res, err = withHub(ctx, func(c *rpc.Client) (*mcp.CallToolResult, error) {
-				var out execOut
-				if r := callHub(ctx, req, c, "exec", map[string]any{"requestId": randID(), "client": clientName(req), "server": in.Server,
-					"command": plan.Command, "description": "git-push 2/2: " + in.Description, "timeoutSec": in.TimeoutSec}, &out, ""); r != nil {
-					return r, nil
-				}
-				return textOK(layoutGitPush(in.Server, plan, b, in.Remote, in.Create, out)), nil
-			})
-			return res, nil, err
+			out, r := door.exec(ctx, req, in.Server, plan.Command, "git-push 2/2: "+in.Description, in.TimeoutSec)
+			if r != nil {
+				return r, nil, nil
+			}
+			return textOK(layoutGitPush(in.Server, plan, b, in.Remote, in.Create, out)), nil, nil
+		})
+	mcp.AddTool(s, &mcp.Tool{Name: "run-ci", Description: runCIDescription},
+		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeRunCIInput) (*mcp.CallToolResult, any, error) {
+			return door.runCI(ctx, req, in), nil, nil
 		})
 	mcp.AddTool(s, &mcp.Tool{Name: "list-servers", Description: "List the saved SSH servers the user has made visible to AI, one per line as `- name (host)`, where host is the server's IP address or hostname; to find a server by its IP, match the host and use its name. " +
 		"A server marked `[locked: unlock the app]` cannot run commands until the user unlocks the app. " +

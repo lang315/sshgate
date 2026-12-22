@@ -463,6 +463,33 @@ func TestEndToEndAutoAllow(t *testing.T) {
 		!strings.HasPrefix(execRec["command"].(string), `git -C "/home/app" pull`) {
 		t.Fatalf("audit: %v / %v", fileRec, execRec)
 	}
+	// run-ci end to end through a real hub: one upload, then the checkout and
+	// the CI command as two execs, all under the grant.
+	if err := os.WriteFile(filepath.Join(proj, ".sshgate-ci.json"), []byte(`{"box": {"dir": "/home/ci", "command": "go vet ./...", "timeoutSec": 3000}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = cs.CallTool(ctx, &mcp.CallToolParams{Name: "run-ci", Arguments: map[string]any{"server": "box"}})
+	if err != nil || res.IsError {
+		t.Fatalf("run-ci: %v %+v", err, res)
+	}
+	if txt := res.Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(txt, "CI passed on box: main "+head[:7]) || !strings.Contains(txt, `stdout:`+"\n"+`sh -c "cd '/home/ci' || exit 1; go vet ./..."`) {
+		t.Fatalf("run-ci answer: %q", txt)
+	}
+	if _, err := os.Stat(filepath.Join(sftpRoot, "home", ".ci.sshgate-ci.bundle")); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines = strings.Split(strings.TrimSpace(string(raw)), "\n")
+	for i, want := range []string{"run-ci 1/3: ", "run-ci 2/3: ", "run-ci 3/3: "} {
+		var rec map[string]any
+		json.Unmarshal([]byte(lines[len(lines)-3+i]), &rec)
+		if rec["description"] != want || rec["approval"] != "auto" || (i == 2 && rec["timeoutSec"] != float64(3000)) {
+			t.Fatalf("audit %d: %v", i, rec)
+		}
+	}
 	if left, _ := filepath.Glob(filepath.Join(proj, ".git", "sshgate-*")); len(left) != 0 {
 		t.Fatalf("temp folders left: %v", left)
 	}

@@ -27,6 +27,12 @@ var (
 	branchChars = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 )
 
+// unsafeInQuotes reports a rune that is not plain text inside double quotes
+// under sh, PowerShell and cmd.
+func unsafeInQuotes(r rune) bool {
+	return strings.ContainsRune("\"$`\\%!", r) || (r >= '\u2018' && r <= '\u201e') || unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+}
+
 // checkGitRemote: an SFTP-form absolute path that is safe inside double quotes
 // under sh, PowerShell and cmd. With create, its parent must not be a root.
 func checkGitRemote(remote string, create bool) error {
@@ -36,14 +42,12 @@ func checkGitRemote(remote string, create bool) error {
 	if winDrive.MatchString(remote) && !winPath.MatchString(remote) {
 		return errors.New("a Windows remote must look like /C:/Users/me/app")
 	}
-	for _, r := range remote {
-		if strings.ContainsRune("\"$`\\%!", r) || (r >= '\u2018' && r <= '\u201e') || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			return errors.New("remote contains a character that is not allowed in a git-push path")
-		}
+	if strings.ContainsFunc(remote, unsafeInQuotes) {
+		return errors.New("the folder path contains a character that is not allowed")
 	}
 	if create {
 		if p := path.Dir(remote); p == "/" || winRoot.MatchString(p) {
-			return errors.New("with create, the repository folder must not sit directly in a root folder")
+			return errors.New("a new repository folder must not sit directly in a root folder")
 		}
 	}
 	return nil
