@@ -1,0 +1,11 @@
+---
+paths:
+  - "internal/hub/reveal.go"
+  - "app/view/reveal*.go"
+  - "app/touchid/**"
+---
+
+# Reveal a saved secret
+
+- Reveal (`reveal.go`, spec `2026-11-22-reveal-secret-design.md`): `servers.reveal {server, field, password}` (UI door only; strict params; `field` is `password`, `suPassword`, `sudoPassword` or `keyPassphrase`, mapped to the stored `enc*` name, else -32602) returns `{value}`, one saved secret, for the app's Show button. Only the human sees a saved secret this way; on every other path saved secrets are never shown. `password` is the master password, checked on every call (no grace window): one reveal at a time (`ErrRevealBusy`), then `writeKeyLocked` (refused under soft and hard lock and with no vault) and the server and blob (`no such server`, `no saved <field>`) under `h.mu`, then `deriveKey` without it, then under `h.mu` the KDF unchanged, `KDF.Verify` (`wrong master password`, the text the app's Touch ID code matches), the lock and the server looked up again, and `config.Decrypt`. Audit: `kind: "config"`, action `secretReveal` or `secretRevealDenied` (wrong password), `server`, `field` (`ConfigRecord.Field`); refusals before the derive write none. Touch ID reveal unseals the master password (helper verb `reveal`) and passes it here; the MCP door never has it.
+- Show a saved secret (`view/reveal.go`): the host editor's `Show <field>` button, beside `Clear` only for a saved secret of an existing host, opens a dialog (master password field, focused; `Use Touch ID` when it is on; when Touch ID is on (`touch.Enabled` as the lock screen last read it) it is asked once by itself through `Toucher.Reveal`; a cancel leaves the password field, and a typed password sent while the sheet is up closes it (`Touch.Cancel`) and drops its late answer). The typed path calls `servers.reveal`; the Touch ID path goes through `touchid.Manager.Reveal`, which sends the unsealed master password to the hub itself, so it never reaches a view. The value shows as read-only, non-selectable text under the field for 1 minute (`revealHide`), never in the input; a save, closing the editor, the `locked` note or a hub stop drops it, through `endReveal`, which also closes a Touch ID sheet still up (left open it would hold the manager's one helper slot). The value is drawn through `model.DisplayText`.

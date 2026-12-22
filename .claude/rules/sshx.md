@@ -1,0 +1,15 @@
+---
+paths:
+  - "internal/sshx/**"
+  - "internal/sekey/**"
+  - "internal/hub/term.go"
+  - "app/view/hostkey.go"
+---
+
+# SSH layer
+
+**SSH layer** (`internal/sshx`):
+- `Registry` caches one `Manager` per server name, keyed by a hash of the `DialConfig` (secrets, `HostKey` and `HostKeyAlgo` included, callbacks excluded). A changed config closes the old connection and dials fresh. The comparison uses the manager's current pin, so a manager that just learned a key by TOFU is kept when the caller comes back with that same pin or with no pin (`--host` mode only: a strict caller's empty pin is never filled from the cache). `Registry.Close(name)` closes and drops one manager; its terminals see EOF and send `term.exit`.
+- Auth `keychain` (`manager.go` `authMethods`, `internal/sekey`): `sekey.NewSigner(KeyHelper, SEKeyBlob, pub)` is an `ssh.Signer` whose every `Sign` runs `sshgate-touchid key-sign` (blob and data as JSON on stdin, 10 s limit, stderr discarded and never in an error). Helper exit 3 becomes `sekey.ErrWrongMac` (a dial that then fails returns `sshx.ErrSEKeyWrongMac`, "does not work on this Mac"), exit 5 `sekey.ErrUnavailable` (a dial that then fails returns `sshx.ErrSEKeyNoSE`), anything else a generic error. `DialConfig` carries `SEKeyBlob`, `PublicKey` and `KeyHelper`; the `Registry` key hashes the blob and the public key.
+- `Manager` holds one lazily dialed `ssh.Client` behind a mutex. When `SuPassword` is set, plain `Exec` runs inside a persistent `su` root shell, framing each command with a random nonce marker (`FrameSuCommand`). A wrong su password must fail closed, never falling back to an unprivileged shell. `ExecSudo` wraps commands with `sudo -S` or `sudo -n` (`wrap.go`).
+- Host keys (`hostkey.go`): every hub path dials strict (`DialConfig.StrictHostKey`): no pin fails with `*HostKeyUnknownError`, a different key with `*HostKeyMismatchError` (wraps `ErrHostKeyMismatch`); both carry the presented key. Nothing on a hub path learns a key, and the approval path refuses an AI-visible server with no pin (`ErrNoHostKey`). The UI door's `term.open` answers those as results (`{status: "hostKeyUnknown", fingerprint, keyType, knownHosts, ...}`, `{status: "hostKeyMismatch", pinned, presented, ...}`), never errors. A retry with `trustHostKey: {fingerprint, keyType}` dials pinned to exactly that key and records it with `config.RecordHostKey`, which writes only while the server is unpinned and still has the dialled host and port (`ErrPinSkipped` otherwise, and the open fails); a failed reload after the write does not fail the open, it only sets `storeError`). `knownHosts` (`KnownHostsHint` on `~/.ssh/known_hosts`, `Options.KnownHostsPath` in tests) is a hint for the human, never pinned. A pin's `HostKeyAlgo` limits `HostKeyAlgorithms` to its family. TOFU (`OnLearnHostKey`, the `Manager` keeping a learned pin) remains only in `--host` mode. `--insecureIgnoreHostKey` skips checks and warns on stderr; it is `--host` mode only, and `sshgate hub` refuses to start with it.
