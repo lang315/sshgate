@@ -18,9 +18,8 @@ import (
 
 // run-ci (spec 2026-12-22-run-ci-design.md) lives in the bridge like git-push:
 // one upload and two execs, each an ordinary door call the hub decides and
-// audits, each command shown in full on its card. Both commands go through a
-// one-off git alias, which git runs with sh on every OS (Git for Windows
-// brings its own), so && works whatever the server's shell is.
+// audits, each command shown in full on its card. Both commands run under sh on
+// every OS, so && works whatever the server's shell is.
 
 const (
 	ciFile           = ".sshgate-ci.json"
@@ -87,6 +86,18 @@ type ciPlan struct {
 	Run      string // runs the command there
 }
 
+// ciShell is the command line that runs body, which holds nothing special in
+// double quotes, under sh from any login shell. Windows has no sh on its PATH,
+// but git runs a one-off ! alias with the one it brings. git may hand an alias
+// the GIT_DIR of the folder it starts in, so that is dropped. Elsewhere plain
+// sh -c is used: interactive bash and zsh, and csh always, would expand the !.
+func ciShell(dir, body string) string {
+	if winDrive.MatchString(dir) {
+		return `git -c "alias.sshgate-ci=!unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; ` + body + `" sshgate-ci`
+	}
+	return `sh -c "` + body + `"`
+}
+
 // planCI: the folder is made with a plain mkdir, which fails when it exists,
 // and marked; an unmarked folder is therefore never cleaned or overwritten.
 // Ignored files (build caches) survive git clean.
@@ -96,9 +107,9 @@ func planCI(dir, command, branch, commit string) ciPlan {
 	r, dest, name := gitPath(dir), path.Dir(dir), "."+path.Base(dir)+".sshgate-ci.bundle"
 	marker := "'" + r + "/.git/sshgate-ci'"
 	return ciPlan{Dest: dest, Name: name,
-		Checkout: `git -c "alias.sshgate-ci=!{ test -f ` + marker + ` || { mkdir '` + r + `' && git init -q '` + r + `' && git -C '` + r + `' config core.autocrlf false && touch ` + marker + `; }; } && ` +
-			`cd '` + r + `' && git fetch -q --no-tags '` + gitPath(dest) + "/" + name + `' refs/heads/` + branch + ` && git checkout -q -f --detach ` + commit + ` && git clean -q -ffd" sshgate-ci`,
-		Run: `git -C "` + r + `" -c "alias.sshgate-ci=!` + command + `" sshgate-ci`,
+		Checkout: ciShell(dir, `{ test -f `+marker+` || { mkdir '`+r+`' && git init -q '`+r+`' && git -C '`+r+`' config core.autocrlf false && touch `+marker+`; }; } && `+
+			`cd '`+r+`' && git fetch -q --no-tags '`+gitPath(dest)+"/"+name+`' refs/heads/`+branch+` && git checkout -q -f --detach `+commit+` && git clean -q -ffd`),
+		Run: ciShell(dir, `cd '`+r+`' || exit 1; `+command),
 	}
 }
 

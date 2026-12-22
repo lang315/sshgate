@@ -19,6 +19,7 @@ import (
 // answer, when set, may replace an exec's result.
 type ciServer struct {
 	log    []map[string]any
+	shell  []string // the login shell and its flags; default sh
 	answer func(command string) map[string]any
 }
 
@@ -51,7 +52,11 @@ func (c *ciServer) dial(context.Context) (net.Conn, error) {
 			}
 		}
 		var out, errb strings.Builder
-		cmd := exec.Command("sh", "-c", command)
+		sh := append(c.shell[:len(c.shell):len(c.shell)], "-c", command)
+		if c.shell == nil {
+			sh = []string{"sh", "-c", command}
+		}
+		cmd := exec.Command(sh[0], sh[1:]...)
 		cmd.Dir, cmd.Stdout, cmd.Stderr = os.TempDir(), &out, &errb
 		cmd.Run()
 		return map[string]any{"exitCode": cmd.ProcessState.ExitCode(), "stdout": out.String(), "stderr": errb.String(), "durationMs": 83000}, nil
@@ -108,7 +113,7 @@ func TestRunCIPasses(t *testing.T) {
 		t.Fatalf("CI folder at %s", got)
 	}
 	if len(srv.log) != 2 || srv.log[0]["description"] != "run-ci 2/3: before merge" || srv.log[1]["description"] != "run-ci 3/3: before merge" ||
-		srv.log[1]["command"] != `git -C "`+dir+`" -c "alias.sshgate-ci=!pwd && cat a.txt" sshgate-ci` || srv.log[1]["timeoutSec"] != float64(1800) {
+		srv.log[1]["command"] != `sh -c "cd '`+dir+`' || exit 1; pwd && cat a.txt"` || srv.log[1]["timeoutSec"] != float64(1800) {
 		t.Fatalf("execs %v", srv.log)
 	}
 	if left, _ := filepath.Glob(filepath.Join(repo, ".git", "sshgate-*")); len(left) != 0 {
@@ -229,11 +234,57 @@ func TestRunCIConfigRefusedBeforeHub(t *testing.T) {
 	}
 }
 
+// The commands mean the same in any login shell, and in the interactive one a
+// human pastes them into (Send to tab): no ! for bash, zsh or csh to expand.
+func TestRunCIAnyLoginShell(t *testing.T) {
+	for _, sh := range [][]string{{"sh"}, {"bash"}, {"zsh", "-f"}, {"tcsh", "-f"}, {"csh", "-f"}, {"bash", "--norc", "-i"}} {
+		t.Run(strings.Join(sh, " "), func(t *testing.T) {
+			if _, err := exec.LookPath(sh[0]); err != nil {
+				t.Skip(sh[0] + " not installed")
+			}
+			_, dir := ciProject(t, "cat a.txt && echo 'b  c' && exit 7")
+			srv := &ciServer{shell: sh}
+			res := callTool(t, BuildBridgeServer(srv.dial), "run-ci", map[string]any{"server": "box"})
+			if res.IsError || !strings.HasPrefix(text(res), "CI failed") || !strings.Contains(text(res), "exit code: 7\nstdout:\na\nb  c\n") {
+				t.Fatalf("%v %q", res.IsError, text(res))
+			}
+			for _, e := range srv.log {
+				if strings.Contains(e["command"].(string), "!") {
+					t.Fatalf("history expansion: %s", e["command"])
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".git", "sshgate-ci")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// On Windows the commands start in the login folder as a git alias, and git
+// hands the alias GIT_DIR when that folder is a repository with a separate git
+// dir; the CI folder's git commands must not act on that repository.
+func TestCIShellWindowsIgnoresLoginRepo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("runs the command under a POSIX sh")
+	}
+	gitRepo(t) // skips without git
+	home, dir := t.TempDir(), filepath.Join(t.TempDir(), "ci")
+	git(t, home, "init", "-q", "--separate-git-dir", filepath.Join(t.TempDir(), "dotfiles"))
+	cmd := exec.Command("sh", "-c", ciShell("/C:/x", "git init -q '"+dir+"' && git -C '"+dir+"' config sshgate.probe yes"))
+	cmd.Dir = home
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if git(t, dir, "config", "--local", "sshgate.probe") != "yes" || strings.Contains(git(t, home, "config", "--local", "--list"), "sshgate.probe") {
+		t.Fatal("the alias worked on the login folder's repository")
+	}
+}
+
 func TestPlanCIWindows(t *testing.T) {
 	p := planCI("/C:/Users/me/ci/app", "go vet ./...", "feat/x", "0123abc")
 	want := ciPlan{Dest: "/C:/Users/me/ci", Name: ".app.sshgate-ci.bundle",
-		Checkout: `git -c "alias.sshgate-ci=!{ test -f 'C:/Users/me/ci/app/.git/sshgate-ci' || { mkdir 'C:/Users/me/ci/app' && git init -q 'C:/Users/me/ci/app' && git -C 'C:/Users/me/ci/app' config core.autocrlf false && touch 'C:/Users/me/ci/app/.git/sshgate-ci'; }; } && cd 'C:/Users/me/ci/app' && git fetch -q --no-tags 'C:/Users/me/ci/.app.sshgate-ci.bundle' refs/heads/feat/x && git checkout -q -f --detach 0123abc && git clean -q -ffd" sshgate-ci`,
-		Run:      `git -C "C:/Users/me/ci/app" -c "alias.sshgate-ci=!go vet ./..." sshgate-ci`}
+		Checkout: `git -c "alias.sshgate-ci=!unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; { test -f 'C:/Users/me/ci/app/.git/sshgate-ci' || { mkdir 'C:/Users/me/ci/app' && git init -q 'C:/Users/me/ci/app' && git -C 'C:/Users/me/ci/app' config core.autocrlf false && touch 'C:/Users/me/ci/app/.git/sshgate-ci'; }; } && cd 'C:/Users/me/ci/app' && git fetch -q --no-tags 'C:/Users/me/ci/.app.sshgate-ci.bundle' refs/heads/feat/x && git checkout -q -f --detach 0123abc && git clean -q -ffd" sshgate-ci`,
+		Run:      `git -c "alias.sshgate-ci=!unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; cd 'C:/Users/me/ci/app' || exit 1; go vet ./..." sshgate-ci`}
 	if p != want {
 		t.Fatalf("got %+v\nwant %+v", p, want)
 	}

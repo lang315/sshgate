@@ -437,6 +437,10 @@ func (h *Hub) ServersForMCP() []ServerInfo {
 	return out
 }
 
+// runningHold is how long an approved exec holds the idle lock off. It may run
+// for an hour; the key need not stay for that. A var so tests can shorten it.
+var runningHold = 10 * time.Minute
+
 func clampTimeout(sec int) int {
 	switch {
 	case sec == 0:
@@ -690,16 +694,19 @@ func (h *Hub) Exec(ctx context.Context, r ExecRequest) (ExecResponse, error) {
 		return ExecResponse{Stdout: mcpserver.SentToTabText}, nil
 	}
 
-	// Approved: count as running so the idle auto-lock waits for it. AI
-	// traffic never touches lastActivity: the idle clock is UI input only.
+	// Approved: count as running so the idle auto-lock waits for it, but only
+	// for runningHold. AI traffic never touches lastActivity: the idle clock is
+	// UI input only.
 	h.mu.Lock()
 	h.running++
 	h.mu.Unlock()
-	defer func() {
+	release := sync.OnceFunc(func() {
 		h.mu.Lock()
 		h.running--
 		h.mu.Unlock()
-	}()
+	})
+	defer release()
+	defer time.AfterFunc(runningHold, release).Stop()
 
 	if ctx.Err() != nil {
 		base.Outcome = string(broker.ApprovedButCancelled)

@@ -18,7 +18,7 @@ An AI agent runs the project's CI command on one saved server, against the commi
 | Which code | A CI-only folder put at exactly the commit; ignored files stay | The server's own checkout; a new clone per run |
 | Long runs | The hub's exec cap goes from 600 to 3600 s | A background job with polling |
 | Approvals | One card per step: upload, checkout, command | One card for the run (a new hub request type; rejected for `git-push` too, since the card would show a summary and not the commands) |
-| Shell | `sh` on every OS, through a one-off git alias | The server's own shell (`a; b` in PowerShell 5.1 can pass when `a` failed) |
+| Shell | `sh` on every OS: `sh -c` on Linux and macOS, a one-off git alias on Windows, where `sh` is not on PATH | The server's own shell (`a; b` in PowerShell 5.1 can pass when `a` failed) |
 | Config in git | Gitignored in this public repository | Committed |
 
 ## Behaviour
@@ -31,6 +31,14 @@ An AI agent runs the project's CI command on one saved server, against the commi
 The answer starts with `CI passed` or `CI failed`, the commit and the run time (`durationMs`, new in the hub's exec answer; absent from an older hub). A failed command is a normal result. A denied step, a failed checkout, a timeout, and Send to tab are tool errors: Send to tab answers exit code 0 for a command that did not run here, so it must not read as a pass.
 
 The agent can edit `.sshgate-ci.json`. That adds no power: each command is on its card, and `exec` already takes any command.
+
+## After review (2026-12-22)
+
+- Linux and macOS use `sh -c`, not the git alias: its `!` is history expansion in an interactive bash or zsh (Send to tab) and always in csh.
+- The Windows alias unsets `GIT_DIR`, which git sets for an alias when the login folder is a repository with a separate git dir.
+- An approved exec holds the idle lock off for 10 minutes only, as before the cap was raised. The command still finishes after the lock.
+- Waiting for the shared su shell ends at the command's own timeout or cancel.
+- No SSH keepalive was added for execs: Go's dialer already sends TCP keepalives every 15 s.
 
 ## Known limits
 

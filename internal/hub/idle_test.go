@@ -179,6 +179,44 @@ func TestIdleLockHeldOffByRunningCommand(t *testing.T) {
 
 // R17: xterm answers terminal queries by itself through term.write. Only
 // writes the app marks as user input hold off the idle lock.
+// A command may run for an hour; it holds the idle lock off only for the first
+// runningHold, and still finishes and answers after the vault has locked.
+func TestIdleLockHeldOffByLongCommandOnlySoLong(t *testing.T) {
+	defer func(d time.Duration) { runningHold = d }(runningHold)
+	runningHold = 400 * time.Millisecond
+	fe := &fakeExec{delay: 2 * time.Second, res: sshx.ExecResult{Stdout: "done"}}
+	h, _ := newEncryptedHub(t, Options{IdleLock: 100 * time.Millisecond, Dialer: func(sshx.DialConfig) Executor { return fe }})
+	if err := h.Unlock("pw"); err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		res ExecResponse
+		err error
+	}
+	got := make(chan answer, 1)
+	go func() {
+		res, err := h.Exec(context.Background(), ExecRequest{Server: "vis", Command: "ls"})
+		got <- answer{res, err}
+	}()
+	waitPending(t, h.Broker(), 1)
+	h.Broker().Decide(h.Broker().Pending()[0].ID, broker.Decision{Outcome: broker.Allowed})
+	time.Sleep(250 * time.Millisecond)
+	if h.Locked() {
+		t.Fatal("locked inside runningHold")
+	}
+	if !waitLocked(h) || len(got) != 0 {
+		t.Fatal("not locked while the long command still ran")
+	}
+	if a := <-got; a.err != nil || a.res.Stdout != "done" {
+		t.Fatalf("answer after the lock: %+v", a)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.running != 0 {
+		t.Fatalf("running %d", h.running)
+	}
+}
+
 func TestIdleLockTermWriteNeedsUserFlag(t *testing.T) {
 	for _, user := range []bool{false, true} {
 		h, _ := newEncryptedHub(t, Options{IdleLock: 300 * time.Millisecond})

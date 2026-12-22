@@ -36,7 +36,7 @@ type DialConfig struct {
 
 // Manager owns one lazily dialed client. mu guards client, su, sftp and
 // kaStop and is only ever held briefly (dialing aside): commands run without
-// it, so a long Exec never blocks OpenSession, keepalive, or Close. suMu
+// it, so a long Exec never blocks OpenSession, keepalive, or Close. suBusy
 // serializes use of the single shared su root shell.
 type Manager struct {
 	cfg    DialConfig // HostKey is only the initial pin; see pin
@@ -46,7 +46,7 @@ type Manager struct {
 	su     *suShell
 	sftp   *sftpConn     // shared SFTP client; see sftp.go
 	kaStop chan struct{} // non-nil while a keepalive goroutine runs
-	suMu   sync.Mutex
+	suBusy chan struct{} // holds one token while a command uses the su shell; a channel, so waiting for it can be cancelled
 }
 
 type suShell struct {
@@ -58,7 +58,7 @@ type suShell struct {
 }
 
 func NewManager(cfg DialConfig) *Manager {
-	m := &Manager{cfg: cfg}
+	m := &Manager{cfg: cfg, suBusy: make(chan struct{}, 1)}
 	m.pin.Store(&cfg.HostKey)
 	return m
 }
@@ -203,6 +203,14 @@ var ErrCancelled = errors.New("cancelled; the remote process may still be runnin
 // ErrTimeout is wrapped by every command timeout error.
 var ErrTimeout = errors.New("command timed out")
 
+// ctxErr is a done ctx as ErrTimeout or ErrCancelled.
+func ctxErr(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrTimeout, ctx.Err())
+	}
+	return fmt.Errorf("%w: %w", ErrCancelled, ctx.Err())
+}
+
 // runOnce runs cmd on sess, which it owns and closes. It never takes m.mu.
 func (m *Manager) runOnce(ctx context.Context, sess *ssh.Session, cmd string, stdin string) (ExecResult, error) {
 	defer sess.Close()
@@ -260,11 +268,7 @@ func (m *Manager) runOnce(ctx context.Context, sess *ssh.Session, cmd string, st
 		_ = sess.Signal(ssh.SIGKILL)
 		sess.Close()
 		<-done
-		res := ExecResult{Stdout: out.String(), Stderr: errb.String()}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return res, fmt.Errorf("%w: %w", ErrTimeout, ctx.Err())
-		}
-		return res, fmt.Errorf("%w: %w", ErrCancelled, ctx.Err())
+		return ExecResult{Stdout: out.String(), Stderr: errb.String()}, ctxErr(ctx)
 	}
 }
 
@@ -439,7 +443,7 @@ func ping(c *ssh.Client, timeout time.Duration) error {
 }
 
 // ensureElevated returns the shared su shell, starting one if needed. The
-// caller holds suMu; m.mu is held only around state reads and writes, not
+// caller holds suBusy; m.mu is held only around state reads and writes, not
 // while the su handshake runs.
 func (m *Manager) ensureElevated() (*suShell, error) {
 	m.mu.Lock()
@@ -539,11 +543,18 @@ func (m *Manager) startSu(client *ssh.Client) (*suShell, error) {
 // non-zero code is data, not an error; only transport/timeout/cancellation
 // problems (which poison the persistent su shell) are returned as errors.
 func (m *Manager) execElevated(ctx context.Context, cmd string) (string, int, error) {
-	m.suMu.Lock() // one command at a time on the shared root shell
-	defer m.suMu.Unlock()
+	select {
+	case m.suBusy <- struct{}{}: // one command at a time on the shared root shell
+		defer func() { <-m.suBusy }()
+	case <-ctx.Done():
+		return "", 0, ctxErr(ctx)
+	}
 	sh, err := m.ensureElevated()
 	if err != nil {
 		return "", 0, err
+	}
+	if ctx.Err() != nil { // the wait or the elevation used up its time: do not start it
+		return "", 0, ctxErr(ctx)
 	}
 	n := nonce()
 	fmt.Fprintf(sh.stdin, "%s\n", FrameSuCommand(cmd, n))
@@ -599,10 +610,7 @@ func waitCommandOutput(ctx context.Context, r *bufio.Reader, timeoutMs int, mark
 		return "", 0, fmt.Errorf("%w after %dms", ErrTimeout, timeoutMs)
 	case <-ctx.Done():
 		kill()
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "", 0, fmt.Errorf("%w: %w", ErrTimeout, ctx.Err())
-		}
-		return "", 0, fmt.Errorf("%w: %w", ErrCancelled, ctx.Err())
+		return "", 0, ctxErr(ctx)
 	}
 }
 

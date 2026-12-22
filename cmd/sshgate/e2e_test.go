@@ -472,7 +472,7 @@ func TestEndToEndAutoAllow(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("run-ci: %v %+v", err, res)
 	}
-	if txt := res.Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(txt, "CI passed on box: main "+head[:7]) || !strings.Contains(txt, `stdout:`+"\n"+`git -C "/home/ci" -c "alias.sshgate-ci=!go vet ./..." sshgate-ci`) {
+	if txt := res.Content[0].(*mcp.TextContent).Text; !strings.HasPrefix(txt, "CI passed on box: main "+head[:7]) || !strings.Contains(txt, `stdout:`+"\n"+`sh -c "cd '/home/ci' || exit 1; go vet ./..."`) {
 		t.Fatalf("run-ci answer: %q", txt)
 	}
 	if _, err := os.Stat(filepath.Join(sftpRoot, "home", ".ci.sshgate-ci.bundle")); err != nil {

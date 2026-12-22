@@ -337,8 +337,8 @@ func TestExecDoesNotBlockOpenSession(t *testing.T) {
 func TestSuLockDoesNotBlockOpenSessionOrClose(t *testing.T) {
 	srv := sshtest.Start(t)
 	m := fakeManager(t, srv)
-	m.suMu.Lock()
-	defer m.suMu.Unlock()
+	m.suBusy <- struct{}{}
+	defer func() { <-m.suBusy }()
 	within(t, "OpenSession while su busy", func() {
 		sess, err := m.OpenSession()
 		if err != nil {
@@ -348,6 +348,30 @@ func TestSuLockDoesNotBlockOpenSessionOrClose(t *testing.T) {
 		sess.Close()
 	})
 	within(t, "Close while su busy", m.Close)
+}
+
+// A command waiting for the su shell gives up at its own timeout or cancel,
+// not when the command before it ends (up to an hour), and never runs late.
+func TestSuWaitHonoursContext(t *testing.T) {
+	srv := sshtest.Start(t)
+	m := NewManager(DialConfig{Host: srv.Host, Port: srv.Port, User: "u", Password: "p", SuPassword: "x", Auth: "password", Insecure: true, TimeoutMs: 30000})
+	t.Cleanup(m.Close)
+	m.suBusy <- struct{}{}
+	defer func() { <-m.suBusy }()
+	within(t, "timeout while su busy", func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if _, err := m.Exec(ctx, "uptime"); !errors.Is(err, ErrTimeout) {
+			t.Errorf("err %v", err)
+		}
+	})
+	within(t, "cancel while su busy", func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := m.Exec(ctx, "uptime"); !errors.Is(err, ErrCancelled) {
+			t.Errorf("err %v", err)
+		}
+	})
 }
 
 func TestTermEchoOverFakeServer(t *testing.T) {
