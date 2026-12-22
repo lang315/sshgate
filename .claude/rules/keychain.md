@@ -1,0 +1,12 @@
+---
+paths:
+  - "internal/hub/keys.go"
+  - "internal/sekey/**"
+  - "internal/config/keys.go"
+  - "app/view/keychain.go"
+---
+
+# Keychain (Secure Enclave keys)
+
+- Keychain (`keys.go`, `internal/sekey`, `config/keys.go`, spec `2026-11-17-keychain-design.md`): Secure Enclave SSH keys (ECDSA P-256, macOS only), kept as `config.Key` (`name`, `type` always `se-p256`, `publicKey`, `created`, `encBlob`) in `File.Keys`. `keys.list` (no params), `keys.create {name}` and `keys.delete {name}` are UI-door only (strict params, `ErrLocked` while locked; the MCP door has nothing new); each write goes through `config.Update` under `h.mu` (`writeKeyLocked`) and writes a `kind: "config"` audit record, action `keyCreate` or `keyDelete`, with `key` (the name), never the blob. `keys.create` checks the lock state, then the name (`config.ValidKeyName`: 1-64 bytes of `A-Za-z0-9._-`), then uniqueness (`ErrKeyExists`), all before the helper runs and without `h.mu` held across it, then checks the lock again before it writes; it fails with `sshx.ErrSEKeyNoHelper` when the hub has no `KeyHelper`. A failed reload after the write does not fail the create (the reply carries the key; `storeError` reports the reload), since a retry would find the name taken. `keys.list` returns `{name, type, publicKey, created, usedBy}` (`usedBy` is always an array); `keys.delete` refuses a key a server uses (`ErrKeyInUse`). The blob (the CryptoKit `dataRepresentation`) never reaches a UI-door or MCP-door reply, an audit record, a log, an error string or a command-line argument: it goes from the vault to the hub's memory to the helper's stdin. `hub --keyHelper=<path>` (`Options.KeyHelper`, `mcpserver.Deps.KeyHelper`) names the `sshgate-touchid` helper; the app passes it (`hubproc.LaunchFor`, the path from `touchid.HelperPath`). Without it (`hub --cli` by hand, `sshgate --host`) there is no Keychain: hosts fail with "Secure Enclave keys need the sshgate app on macOS", and so does `keys.create`. `import.apply` never sets `keychain`.
+- Keychain view (`view/keychain.go`, sidebar item after Hosts and Audit): one card per key, New key and delete dialogs, and the editor's Keychain auth (a select of key names). `keys.list` is called only from a user action (entering the view, the editor first needing it, after a create, a delete or a host save), never from `build`, a timer or a redraw (idle lock). Delete is a `decisionButton` with `toneDangerFill` and the 500 ms delay, Cancel is the filled primary with focus, and Delete is disabled while the key is in use.
