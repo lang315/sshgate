@@ -155,12 +155,27 @@ The app keeps your master password in `~/Library/Application Support/sshgate/tou
 | Tool | Arguments | Notes |
 |---|---|---|
 | `list-servers` | none | Servers visible to AI, one per line as `- name (host)`, host being the IP or hostname, so an agent that knows only an IP can find the name; `[locked: unlock the app]` while the vault is locked, except hosts on auto-allow while the app is locked. No approval needed. |
-| `exec` | `server` (required, a name from `list-servers`), `command`, `description` (optional, at most 500 bytes), `stdin` (optional, at most 256 KiB), `timeoutSec` (1–600, default 60) | Waits for your decision for up to 5 minutes, then fails as expired. Runs at once on a host with an auto-allow grant. |
+| `exec` | `server` (required, a name from `list-servers`), `command`, `description` (optional, at most 500 bytes), `stdin` (optional, at most 256 KiB), `timeoutSec` (1–3600, default 60) | Waits for your decision for up to 5 minutes, then fails as expired. Runs at once on a host with an auto-allow grant. |
 | `sudo-exec` | same as `exec`, without `stdin` | Runs `sudo -S` with the saved sudo password, or `sudo -n` if none is saved. Always waits for you, unless the host has a grant and **Also auto-allow sudo-exec** is ticked. |
 
 `stdin` lets an agent edit a project on the host: it writes a file with `cat > path` and the content as `stdin`, or edits one with `git apply` and a unified diff as `stdin`. You see the full stdin in the request before you allow it, and the audit log keeps it. Send to tab is not available for a command with stdin. After an update, restart the app before an agent uses stdin: an app still running the older hub refuses it. Not available on a host with a su password, or with `sudo-exec`. Stdin may hold newlines, tabs, carriage returns and the joiners and byte-order mark of ordinary text (ZWNJ, ZWJ, BOM); other control and invisible formatting characters are refused. Stdin containing `[REDACTED:` is refused (it is masked output, and writing it back would corrupt the file), so an agent cannot write or patch text that contains that marker.
 
 Through the bridge the AI also gets `upload` and `download` (not in `--host` mode). They copy files and folders, binary ones included, between the folder the MCP client started the bridge in (the project folder; local paths are relative to it and the hub refuses any that leave it; it also refuses a project folder that is your home folder or contains it) and an existing absolute folder on a saved server. Arguments: `server`, `local` and `remote` (1 to 100 sources and one destination folder), `overwrite` (default false: existing files are skipped), `description`, `timeoutSec` (1–3600, default 600). Each call waits for your decision like `exec`, and runs at once on a host with an auto-allow grant (audited `approval: "auto"`); Send to tab is not available. Not available on a host with a su password. A downloaded file holding a recognised secret (the kinds above, or a saved secret of that server) is not saved and is listed as refused with its kinds. Downloaded files are written without execute bits.
+
+`run-ci` (bridge only) runs your project's CI command on one saved server and reports `CI passed` or `CI failed` with the output. Put `.sshgate-ci.json` in the project folder, one entry per server:
+
+```json
+{
+  "linux-box": { "dir": "/home/me/ci/app", "command": "go vet ./... && go test ./..." },
+  "win-box": { "dir": "/C:/Users/me/ci/app", "command": "sh scripts/ci.sh", "timeoutSec": 3600 }
+}
+```
+
+- `dir` is a folder only for CI. Its parent must exist; `run-ci` makes the folder itself and refuses one it did not make. Every run puts it at exactly the tested commit and deletes untracked files there; ignored files (build caches) stay.
+- `command` runs under `sh` in that folder on every OS (on Windows, the `sh` of Git for Windows). It is one line without `"`, `$`, `` ` ``, `\`, `%` or `!`; put anything longer in a script in the repository. `timeoutSec` is 1–3600, default 1800.
+- Arguments: `server`, `branch` (default the current one; committed work only), `description`. Each run asks you three times, for the upload, the checkout and the command, or not at all on a host with an auto-allow grant. Do one run at a time per folder.
+- The server needs git, not a GitHub login. After an update, restart the app: an older one still stops a command after 600 seconds.
+- The file names your servers and folders. Leave it out of a public repository.
 
 - Each command runs in a fresh non-interactive shell, so `cd` and environment variables do not carry over between calls; combine steps into one command. The exception is a server with a saved **su** password: its commands run inside one persistent root shell.
 - The result is `exit code: N`, then `stdout:` and `stderr:` sections. A non-zero exit code is a normal result, not a tool error.

@@ -97,10 +97,11 @@ type ExecRequest struct {
 }
 
 type ExecResponse struct {
-	ExitCode int            `json:"exitCode"`
-	Stdout   string         `json:"stdout"`
-	Stderr   string         `json:"stderr"`
-	Redacted map[string]int `json:"redacted,omitempty"` // RedactPatterns counts by kind, both streams; includes values masked in parts of long output the cap drops
+	ExitCode   int            `json:"exitCode"`
+	Stdout     string         `json:"stdout"`
+	Stderr     string         `json:"stderr"`
+	Redacted   map[string]int `json:"redacted,omitempty"`   // RedactPatterns counts by kind, both streams; includes values masked in parts of long output the cap drops
+	DurationMs int64          `json:"durationMs,omitempty"` // how long the command ran, without the wait for a decision
 }
 
 type Hub struct {
@@ -442,8 +443,8 @@ func clampTimeout(sec int) int {
 		return 60
 	case sec < 1:
 		return 1
-	case sec > 600:
-		return 600
+	case sec > 3600:
+		return 3600
 	}
 	return sec
 }
@@ -686,7 +687,7 @@ func (h *Hub) Exec(ctx context.Context, r ExecRequest) (ExecResponse, error) {
 	case broker.SentToTab:
 		base.Outcome = string(broker.SentToTab)
 		h.record(base)
-		return ExecResponse{Stdout: "User chose to run this in their terminal; no output captured"}, nil
+		return ExecResponse{Stdout: mcpserver.SentToTabText}, nil
 	}
 
 	// Approved: count as running so the idle auto-lock waits for it. AI
@@ -769,5 +770,5 @@ func (h *Hub) run(ctx context.Context, name string, dc sshx.DialConfig, cmd, std
 	code := res.ExitCode
 	base.Outcome, base.ExitCode, base.Redacted = string(broker.Allowed), &code, counts
 	h.record(base)
-	return ExecResponse{ExitCode: res.ExitCode, Stdout: stdout, Stderr: stderr, Redacted: counts}, nil
+	return ExecResponse{ExitCode: res.ExitCode, Stdout: stdout, Stderr: stderr, Redacted: counts, DurationMs: base.DurationMs}, nil
 }

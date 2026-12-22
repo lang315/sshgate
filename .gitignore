@@ -6,3 +6,5 @@
 # memsearch tool index
 /.memsearch/
 app/sshgate-app
+# run-ci's servers and folders; this repository is public
+/.sshgate-ci.json

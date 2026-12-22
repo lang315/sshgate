@@ -24,9 +24,11 @@ type fakeExec struct {
 	stdin string
 	res   sshx.ExecResult
 	err   error
+	delay time.Duration
 }
 
 func (f *fakeExec) Exec(ctx context.Context, cmd string) (sshx.ExecResult, error) {
+	time.Sleep(f.delay)
 	f.calls = append(f.calls, cmd)
 	return f.res, f.err
 }
@@ -228,6 +230,27 @@ func TestDescriptionIsNeverExecuted(t *testing.T) {
 	}
 }
 
+// run-ci reports how long the command ran, without the wait for a decision.
+func TestExecReportsRunTime(t *testing.T) {
+	fe := &fakeExec{delay: 30 * time.Millisecond}
+	h, _ := newHub(t, fe)
+	go func() {
+		if !waitFor(t, "a pending request", func() bool { return len(h.Broker().Pending()) > 0 }) {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+		h.Broker().Decide(h.Broker().Pending()[0].ID, broker.Decision{Outcome: broker.Allowed})
+	}()
+	start := time.Now()
+	res, err := h.Exec(context.Background(), ExecRequest{Server: "vis", Command: "ls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total := time.Since(start).Milliseconds(); res.DurationMs < 30 || res.DurationMs > total-100 {
+		t.Fatalf("DurationMs %d of %d ms in all", res.DurationMs, total)
+	}
+}
+
 func TestDescriptionStillValidated(t *testing.T) {
 	fe := &fakeExec{}
 	h, _ := newHub(t, fe)
@@ -318,7 +341,7 @@ func TestApprovedAfterCancelDoesNotExecute(t *testing.T) {
 }
 
 func TestTimeoutSecClamped(t *testing.T) {
-	if clampTimeout(0) != 60 || clampTimeout(-5) != 1 || clampTimeout(9999) != 600 || clampTimeout(120) != 120 {
+	if clampTimeout(0) != 60 || clampTimeout(-5) != 1 || clampTimeout(9999) != 3600 || clampTimeout(1800) != 1800 || clampTimeout(120) != 120 {
 		t.Fatal("clamp wrong")
 	}
 }
