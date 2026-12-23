@@ -247,6 +247,18 @@ func (d bridgeDoor) exec(ctx context.Context, req *mcp.CallToolRequest, server, 
 	return out, res
 }
 
+// bridgeInstructions is the guide a client gets when it connects, before it
+// loads any tool. Only what spans tools goes here; the rest is in each tool's
+// description. Claude Code cuts it at 4096 characters. It is advice to the AI,
+// not policy, and names no saved server: list-servers decides what is visible.
+const bridgeInstructions = "sshgate runs commands and moves files on the user's saved SSH servers. Use it instead of ssh or scp in a local shell.\n" +
+	"Start with list-servers (no approval needed) and use the names it returns.\n" +
+	"Pick the tool: exec for a command, sudo-exec for root, upload and download for files, git-push to put a branch on a server, run-ci to test a branch there.\n" +
+	"Unless a server has auto-allow on, a human approves each step: combine related steps into one command and fill in `description`.\n" +
+	"If a request is denied, do not retry it or work around it; ask the user.\n" +
+	"The output `" + SentToTabText + "` means there is no result here, even with exit code 0; ask the user what happened.\n" +
+	"`[REDACTED:<kind>]` and `***` are masked values; never write them back to a file."
+
 // BuildBridgeServer forwards the AI tools to the hub's MCP door over a
 // connection dial supplies. The bridge holds no secrets and no policy; the hub
 // is the single policy point. Each door call dials fresh, so the bridge itself
@@ -254,7 +266,7 @@ func (d bridgeDoor) exec(ctx context.Context, req *mcp.CallToolRequest, server, 
 // git plus git bundle create into a temporary folder they remove, then ordinary
 // uploads and execs the hub decides and audits.
 func BuildBridgeServer(dial func(ctx context.Context) (net.Conn, error)) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "sshgate", Version: Version}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "sshgate", Version: Version}, &mcp.ServerOptions{Instructions: bridgeInstructions})
 
 	door := bridgeDoor{dial}
 	withHub := door.with

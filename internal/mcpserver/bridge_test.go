@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -424,5 +425,30 @@ func TestBridgeDescriptionsWindows(t *testing.T) {
 	}
 	if !strings.Contains(d["list-servers"], "every sshgate tool") || strings.Contains(d["list-servers"], "of exec and sudo-exec") {
 		t.Errorf("list-servers description: %q", d["list-servers"])
+	}
+}
+
+// TestBridgeInstructions checks the guide a client gets before it loads any
+// tool: it names every tool, and fits what Claude Code keeps (4096 characters).
+func TestBridgeInstructions(t *testing.T) {
+	srv := BuildBridgeServer(fakeHub(t, nil, ""))
+	ct, st := mcp.NewInMemoryTransports()
+	go srv.Run(context.Background(), st)
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil).Connect(context.Background(), ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	got := cs.InitializeResult().Instructions
+	if len(got) > 4096 {
+		t.Errorf("instructions are %d bytes, over 4096", len(got))
+	}
+	for name := range toolDescriptions(t, srv) {
+		if !regexp.MustCompile(`(^|[^\w-])` + name + `($|[^\w-])`).MatchString(got) {
+			t.Errorf("instructions do not name the tool %q", name)
+		}
+	}
+	if !strings.Contains(got, "User chose to run this in their terminal") {
+		t.Error("instructions do not explain the Send to tab answer")
 	}
 }
