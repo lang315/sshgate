@@ -1,6 +1,7 @@
 package sshtest
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -131,6 +132,9 @@ func (h *rootFS) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
 		fl |= os.O_CREATE
 	}
 	f, err := h.root.OpenFile(rel(r.Filepath), fl, 0o644)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, sftp.ErrSSHFxPermissionDenied // pkg/sftp maps the OS error itself only on Unix
+	}
 	if err != nil {
 		return nil, err
 	}
