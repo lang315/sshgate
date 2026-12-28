@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/lang315/sshgate/internal/sshx/sshtest"
 )
 
 func TestSetEnvAppends(t *testing.T) {
@@ -63,17 +65,17 @@ func TestSetEnvRefusalsLeaveTheFile(t *testing.T) {
 		value string // default "v"
 		want  string
 	}{
-		"key there":            {old: "A=1\nNEW=old\n", want: "NEW is already in the file"},
-		"exported key there":   {old: "  export  NEW=old\n", want: "NEW is already in the file"},
-		"key there after BOM":  {old: "\ufeffNEW=old\n", want: "NEW is already in the file"},
-		"key there, CRLF":      {old: "A=1\r\nNEW=\r\n", want: "NEW is already in the file"},
+		"key set twice":        {old: "NEW=1\nA=1\nexport NEW = 2\n", want: "NEW is set twice"},
+		"open single quote":    {old: "NEW='abc\nrest'\n", want: "NEW opens a quote"},
+		"open double quote":    {old: "  NEW = \"abc\n", want: "NEW opens a quote"},
+		"escaped closing":      {old: "NEW=\"abc\\\"\n", want: "NEW opens a quote"},
+		"too large replaced":   {old: "NEW=1\nA=" + strings.Repeat("x", 32<<10-10) + "\n", value: strings.Repeat("v", 20), want: "32 KiB"},
 		"NUL byte":             {old: "A=1\x00\n", want: "NUL"},
 		"too large":            {old: strings.Repeat("x", 32<<10+1), want: "32 KiB"},
 		"too large with key":   {old: strings.Repeat("x", 32<<10-3), want: "32 KiB"},
-		"value needs quotes":   {old: "A=1\n", value: "a b", want: "NEW"},
 		"value with a quote":   {old: "A=1\n", value: "a'b", want: "NEW"},
 		"value with a newline": {old: "A=1\n", value: "a\nB=2", want: "NEW"},
-		"value with a dollar":  {old: "A=1\n", value: "a$b", want: "NEW"},
+		"value with a control": {old: "A=1\n", value: "a\x1bb", want: "NEW"},
 		"long value":           {old: "A=1\n", value: strings.Repeat("a", 8<<10+1), want: "NEW"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -108,10 +110,7 @@ func TestSetEnvRefusesWhatIsNotARegularFile(t *testing.T) {
 	if err := set("/home"); err != ErrEnvNotRegular {
 		t.Errorf("folder: %v", err)
 	}
-	if err := set("/home/missing"); err != ErrEnvMissing {
-		t.Errorf("missing file: %v", err)
-	}
-	if err := set("/home/no/.env"); err != ErrEnvMissing {
+	if err := set("/home/no/.env"); err != ErrEnvNoFolder {
 		t.Errorf("missing folder: %v", err)
 	}
 	if ents, _ := os.ReadDir(home); len(ents) != 0 {
@@ -166,5 +165,129 @@ func TestSetEnvDropsTheServersWriteErrorText(t *testing.T) {
 	_, err := SetEnv(context.Background(), c, "/home/.env", map[string]string{"NEW": "marker-value"})
 	if err == nil || strings.Contains(err.Error(), "marker-value") || strings.Contains(err.Error(), "cannot write") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestSetEnvReplaces(t *testing.T) {
+	c, _, root := remote(t)
+	p := filepath.Join(root, "home", ".env")
+	for name, tc := range map[string]struct {
+		old, want       string
+		added, replaced []string
+	}{
+		"in place":               {"A=1\nKEY=old\nB=2\n", "A=1\nKEY=new\nB=2\n", nil, []string{"KEY"}},
+		"spaces and export kept": {"  export  KEY=old\n", "  export  KEY=new\n", nil, []string{"KEY"}},
+		"blanks around =":        {"KEY = old\nA=1\n", "KEY=new\nA=1\n", nil, []string{"KEY"}},
+		"tabs around =":          {"\texport KEY\t=\told # note\n", "\texport KEY=new\n", nil, []string{"KEY"}},
+		"commented line stays":   {"# KEY=old\nKEY=old\n", "# KEY=old\nKEY=new\n", nil, []string{"KEY"}},
+		"BOM and CRLF":           {"\ufeffKEY=old\r\nA=1\r\n", "\ufeffKEY=new\r\nA=1\r\n", nil, []string{"KEY"}},
+		"no final newline":       {"A=1\nKEY=a much longer old value", "A=1\nKEY=new", nil, []string{"KEY"}},
+		"closed quotes":          {"KEY='old value' # c\nB=\"open\n", "KEY=new\nB=\"open\n", nil, []string{"KEY"}},
+		"escaped quote inside":   {"KEY=\"a\\\"b\"\n", "KEY=new\n", nil, []string{"KEY"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			write(t, p, tc.old, 0o640)
+			before, _ := os.Stat(p)
+			res, err := SetEnv(context.Background(), c, "/home/.env", map[string]string{"KEY": "new"})
+			if err != nil || res.Created || !slices.Equal(res.Added, tc.added) || !slices.Equal(res.Replaced, tc.replaced) {
+				t.Fatalf("res %+v err %v", res, err)
+			}
+			if got := read(t, p); got != tc.want {
+				t.Fatalf("file %q, want %q", got, tc.want)
+			}
+			after, _ := os.Stat(p)
+			if !os.SameFile(before, after) || before.Mode() != after.Mode() {
+				t.Fatalf("file replaced or mode changed: %v -> %v", before.Mode(), after.Mode())
+			}
+		})
+	}
+}
+
+func TestSetEnvReplacesAndAddsAndQuotes(t *testing.T) {
+	c, _, root := remote(t)
+	p := filepath.Join(root, "home", ".env")
+	write(t, p, "OLD=1\n", 0o600)
+	res, err := SetEnv(context.Background(), c, "/home/.env", map[string]string{"OLD": "p$ss word", "NEW": "a\\b#\"c", "PLAIN": "a_-./:@%+=,9"})
+	if err != nil || !slices.Equal(res.Added, []string{"NEW", "PLAIN"}) || !slices.Equal(res.Replaced, []string{"OLD"}) {
+		t.Fatalf("res %+v err %v", res, err)
+	}
+	if got, want := read(t, p), "OLD='p$ss word'\nNEW='a\\b#\"c'\nPLAIN=a_-./:@%+=,9\n"; got != want {
+		t.Fatalf("file %q, want %q", got, want)
+	}
+}
+
+func TestSetEnvCreatesAMissingFile(t *testing.T) {
+	c, s, root := remote(t)
+	home := filepath.Join(root, "home")
+	var onTheWay []string
+	s.FailSFTPWrite(func([]byte) error {
+		ents, _ := os.ReadDir(home)
+		for _, e := range ents {
+			st, _ := os.Stat(filepath.Join(home, e.Name()))
+			fi, _ := os.Stat(filepath.Join(home, e.Name(), "data"))
+			onTheWay = append(onTheWay, fmt.Sprintf("%v %v", st.Mode().Perm(), fi.Mode().Perm()))
+		}
+		return nil
+	})
+	res, err := SetEnv(context.Background(), c, "/home/.env", map[string]string{"B": "x y", "A": "1"})
+	if err != nil || !res.Created || !slices.Equal(res.Added, []string{"A", "B"}) || len(res.Replaced) != 0 {
+		t.Fatalf("res %+v err %v", res, err)
+	}
+	if got := read(t, filepath.Join(home, ".env")); got != "A=1\nB='x y'\n" {
+		t.Fatalf("file %q", got)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, _ := os.Stat(filepath.Join(home, ".env")); fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mode %v", fi.Mode())
+		}
+		if !slices.Equal(onTheWay, []string{"-rwx------ -rw-------"}) {
+			t.Fatalf("while writing: %v", onTheWay)
+		}
+	}
+	if ents, _ := os.ReadDir(home); len(ents) != 1 {
+		t.Fatalf("left over: %v", ents)
+	}
+}
+
+func TestSetEnvCreateLeavesNothingBehind(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs folder permissions")
+	}
+	for name, tc := range map[string]struct {
+		break_ func(*sshtest.Server, string)
+		want   error
+	}{
+		"no staging folder": {break_: func(s *sshtest.Server, _ string) { s.DenySFTP("Mkdir") }, want: ErrEnvStaging},
+		"read-only folder": {break_: func(_ *sshtest.Server, home string) {
+			os.Chmod(home, 0o500)
+			t.Cleanup(func() { os.Chmod(home, 0o700) })
+		}, want: ErrEnvCreatePermission},
+		"chmod refused": {break_: func(s *sshtest.Server, _ string) { s.DenySFTP("Setstat") }},
+		"write fails": {break_: func(s *sshtest.Server, _ string) {
+			s.FailSFTPWrite(func(b []byte) error { return fmt.Errorf("cannot write %q", b) })
+		}},
+		"the file appeared meanwhile": {break_: func(s *sshtest.Server, home string) {
+			s.FailSFTPWrite(func([]byte) error {
+				return os.WriteFile(filepath.Join(home, ".env"), []byte("THEIRS=1\n"), 0o600)
+			})
+		}, want: ErrEnvChanged},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, s, root := remote(t)
+			home := filepath.Join(root, "home")
+			tc.break_(s, home)
+			_, err := SetEnv(context.Background(), c, "/home/.env", map[string]string{"KEY": "marker-value"})
+			if err == nil || (tc.want != nil && err != tc.want) || strings.Contains(err.Error(), "marker") {
+				t.Fatalf("err = %v", err)
+			}
+			ents, _ := os.ReadDir(home)
+			if tc.want == ErrEnvChanged {
+				if len(ents) != 1 || read(t, filepath.Join(home, ".env")) != "THEIRS=1\n" {
+					t.Fatalf("theirs: %v", ents)
+				}
+			} else if len(ents) != 0 {
+				t.Fatalf("left behind: %v", ents)
+			}
+		})
 	}
 }

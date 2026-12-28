@@ -352,19 +352,32 @@ func BuildBridgeServer(dial func(ctx context.Context) (net.Conn, error)) *mcp.Se
 		"Use this instead of asking for secrets in chat or telling the user to edit the file: the user types the values into the sshgate desktop app, and you get back only the names of the keys written. " +
 		"Do not read the values back afterwards. A running app usually needs a restart before it sees them. " +
 		"Each call names one server and one file and always waits for the user, up to 15 minutes; auto-allow never answers it. " +
-		"For now it only adds new keys to a file that already exists: a key already in the file, and a missing file, are refused and nothing is changed. " +
+		"A key already in the file gets its new value in place; other keys are added at the end; a missing file is created with mode 0600 (its folder must exist). " +
+		"A value with characters other than letters, digits and _-./:@%+=, is written in single quotes, and one holding a single quote or a line break cannot be written. " +
 		"The login user must be able to write the file (no sudo). Not available on servers configured with a su password."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeSecretsInput) (*mcp.CallToolResult, any, error) {
 			res, err := withHub(ctx, func(c *rpc.Client) (*mcp.CallToolResult, error) {
 				var out struct {
-					Added []string `json:"added"`
+					Added    []string `json:"added"`
+					Replaced []string `json:"replaced"`
+					Created  bool     `json:"created"`
 				}
 				if r := callHub(ctx, req, c, "requestSecrets", map[string]any{"requestId": randID(), "client": clientName(req), "server": in.Server,
 					"path": in.Path, "keys": in.Keys, "description": in.Description}, &out, secretsOld); r != nil {
 					return r, nil
 				}
-				n := len(out.Added)
-				return textOK(fmt.Sprintf("wrote %d %s to %s\nadded: %s\n", n, plural(n, "key", "keys"), in.Path, strings.Join(out.Added, ", "))), nil
+				n := len(out.Added) + len(out.Replaced)
+				text := fmt.Sprintf("wrote %d %s to %s\n", n, plural(n, "key", "keys"), in.Path)
+				if len(out.Added) > 0 {
+					text += "added: " + strings.Join(out.Added, ", ") + "\n"
+				}
+				if len(out.Replaced) > 0 {
+					text += "replaced: " + strings.Join(out.Replaced, ", ") + "\n"
+				}
+				if out.Created {
+					text += "created the file (mode 0600)\n"
+				}
+				return textOK(text), nil
 			})
 			return res, nil, err
 		})

@@ -71,6 +71,31 @@ func TestSetEnvOnOpenSSHKeepsOwnerModeAndInode(t *testing.T) {
 	if got := sh("cat /srv/shop/.env"); got != "A=1\nB=2\nPAY_KEY=v1\n" {
 		t.Fatalf("file %q", got)
 	}
+	// A shorter value: the file shrinks, and is still the same file.
+	sh(`printf 'A=1\nLONG = a-much-longer-old-value\nB=2\n' > /srv/shop/.env`)
+	res, err := SetEnv(ctx, c, "/srv/shop/.env", map[string]string{"LONG": "x"})
+	if err != nil || len(res.Replaced) != 1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if after := sh(stat); after != before {
+		t.Fatalf("after a shorter replacement: %q -> %q", before, after)
+	}
+	if got := sh("cat /srv/shop/.env"); got != "A=1\nLONG=x\nB=2\n" {
+		t.Fatalf("file %q", got)
+	}
+
+	// A missing file is made by the login user, 0600, with nothing left beside it.
+	sh(`mkdir -p /srv/new && chown "$(id -u test):$(id -g test)" /srv/new && chmod 755 /srv/new`)
+	if res, err := SetEnv(ctx, c, "/srv/new/.env", map[string]string{"KEY": "a b"}); err != nil || !res.Created {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if got := sh(`stat -c '%U %a' /srv/new/.env; ls -A /srv/new; cat /srv/new/.env`); got != "test 600\n.env\nKEY='a b'\n" {
+		t.Fatalf("created %q", got)
+	}
+	if _, err := SetEnv(ctx, c, "/srv/shop/new.env", map[string]string{"KEY": "v"}); err != ErrEnvCreatePermission {
+		t.Fatalf("no permission to create: %v", err)
+	}
+
 	sh("chmod 600 /srv/shop/.env")
 	if _, err := SetEnv(ctx, c, "/srv/shop/.env", map[string]string{"OTHER": "v"}); err != ErrEnvPermission {
 		t.Fatalf("no permission: %v", err)

@@ -156,7 +156,7 @@ func (a *App) buildColumn(c *ui.Context) {
 				a.focusActive()
 			}
 		})
-		ui.Text(c, "Commands wait for you unless their host is on auto-allow. Enter in a request denies; Allow takes a mouse click.").TextColor(t.TextMuted)
+		ui.Text(c, "Commands wait for you unless their host is on auto-allow. Enter in the reason field denies; Allow takes a mouse click.").TextColor(t.TextMuted)
 		ui.Scroll(c).Grow(1).TrackScroll(&col.scroll).Children(func() {
 			ui.Column(c).Gap(10).Bind(&col.listH).Children(func() {
 				if a.denyAllErr != "" {
@@ -225,6 +225,7 @@ func (a *App) buildItem(c *ui.Context, it model.PendingItem, now time.Time) {
 			if w := model.NonASCIISummary(s.Path, ""); w != "" {
 				ui.Text(c, w).TextColor(t.Warning)
 			}
+			ui.Text(c, "replaces a key that is already there").TextColor(t.Warning)
 			form = a.secretForm(id, len(s.Keys))
 		} else if tr := r.Transfer; tr != nil {
 			src, dst, from := tr.Local, tr.Remote, "from "+tr.Root

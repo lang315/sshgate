@@ -42,13 +42,19 @@ func (f *secretForm) typed(keys []string) (map[string]string, bool) {
 }
 
 // secretFields is one password field per key. Enter moves to the next one
-// and neither writes nor denies.
+// and neither writes nor denies. The line under a field is there with or
+// without its note: a list that changed height would restart the Write delay.
 func (a *App) secretFields(c *ui.Context, r hubapi.Request, f *secretForm) {
 	server := model.DisplayText(r.Server)
 	for i, k := range r.Secrets.Keys {
 		ui.Text(c, model.DisplayText(k)).Font("monospace")
 		in := ui.TextInput(c.Key(fmt.Sprintf("secret-%d-%s", f.seq, k)), &f.values[i]).Password().Placeholder("Value").
 			Label(model.DisplayText(k) + " for " + server).Bind(&f.fields[i])
+		note := ""
+		if model.EnvQuoted(strings.TrimSpace(f.values[i])) {
+			note = "written in single quotes"
+		}
+		ui.Text(c, note).TextColor(c.Theme().TextMuted)
 		if in.Submitted() && i+1 < len(f.fields) {
 			f.fields[i+1].Focus()
 		}

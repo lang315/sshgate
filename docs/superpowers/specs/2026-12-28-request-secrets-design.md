@@ -87,12 +87,12 @@ One function in `internal/files` (my call on the name: `SetEnv(ctx, client, path
 
 **Existing file.** It must be a regular file of at most 32 KiB with no NUL byte.
 
-- A line sets a key when it is `KEY=`, with optional leading spaces and `export `, which are kept. Commented lines do not count.
+- A line sets a key when it is `KEY=`, with optional leading spaces and `export `, which are kept, and optional spaces or tabs around the `=`. A replaced line is written as `KEY=value` after what was kept, so `KEY = value` is replaced and the file never gets the key twice. Commented lines do not count.
 - Refused, naming the key: a key set twice, or one whose current value opens a quote that does not close on its line. Replacing either could break the file.
 - New keys go at the end, after a newline if the last line lacks one. The file's CRLF or LF is kept.
 - The write is in place through one open handle: write from offset 0, then truncate to the new length. That keeps owner, mode, ACLs and the inode, so a single-file Docker bind mount still sees the change. `upload`'s temp file plus rename would lose all of these. The size cap, checked on the new content too, keeps the write to one SFTP packet, so a dropped connection cannot leave half the text; one that drops between the write and the truncate can leave old bytes at the end when the file got shorter.
 
-**Missing file.** Written inside a 0700 staging folder, set to 0600, then moved into place without replacing, reusing `makePrivate` and `commitRemote`.
+**Missing file.** Written inside a 0700 staging folder, set to 0600, then moved into place without replacing, reusing `makePrivate` and `commitRemote`. When the staging folder cannot be made, the request is refused.
 
 The AI sees fixed texts for the expected failures (no permission, folder missing, symlink, not a regular file, too large, key set twice, open quote) and the generic connection error for the rest. Details go to the audit reason and stderr.
 

@@ -82,6 +82,40 @@ func TestWriteNeedsEveryFieldAndTheDelayAndSendsTrimmedValues(t *testing.T) {
 	}
 }
 
+func TestTheCardSaysWhatWillHappen(t *testing.T) {
+	_, tt, _, _ := secretsCard(t, "A_KEY", "B_KEY")
+	const replaces, quoted = "replaces a key that is already there", "written in single quotes"
+	if !tt.HasText(replaces) || tt.HasText(quoted) {
+		t.Fatal(tt.Texts())
+	}
+	typeInto(t, tt, "A_KEY for box", "  plain/value  ") // trimmed, so plain
+	if tt.HasText(quoted) {
+		t.Fatal("a plain value is marked", tt.Texts())
+	}
+	typeInto(t, tt, "B_KEY for box", "has space")
+	n := 0
+	for _, s := range tt.Texts() {
+		if s == quoted {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d fields marked: %q", n, tt.Texts())
+	}
+}
+
+// A note that comes or goes while typing must not move the list: that would
+// disable Write again for the whole delay.
+func TestAQuotingNoteDoesNotRestartTheWriteDelay(t *testing.T) {
+	_, tt, _, d := secretsCard(t, "A_KEY")
+	typeInto(t, tt, "A_KEY for box", "has space")
+	tt.Frame() // the list's new height, if any, is seen a frame later
+	write(tt)
+	if got := decided(d); !strings.Contains(got, `"A_KEY":"has space"`) {
+		t.Fatalf("Write was not clickable: %q %q", got, tt.Texts())
+	}
+}
+
 func TestEnterInAValueFieldMovesOnAndDecidesNothing(t *testing.T) {
 	_, tt, _, d := secretsCard(t, "A_KEY", "B_KEY")
 	typeInto(t, tt, "A_KEY for box", "one")

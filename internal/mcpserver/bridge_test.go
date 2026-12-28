@@ -448,6 +448,22 @@ func TestBridgeRequestSecrets(t *testing.T) {
 	}
 }
 
+func TestBridgeRequestSecretsSaysWhatItDid(t *testing.T) {
+	dial := func(context.Context) (net.Conn, error) {
+		client, server := net.Pipe()
+		s := rpc.NewServer()
+		s.HandleRequest("requestSecrets", func(context.Context, json.RawMessage) (any, error) {
+			return map[string]any{"added": []string{"PAY_A"}, "replaced": []string{"PAY_B"}, "created": true}, nil
+		})
+		go s.Serve(context.Background(), server, server)
+		return client, nil
+	}
+	res := callTool(t, BuildBridgeServer(dial), "request-secrets", map[string]any{"server": "vis", "path": "/srv/.env", "keys": []string{"PAY_A", "PAY_B"}})
+	if res.IsError || text(res) != "wrote 2 keys to /srv/.env\nadded: PAY_A\nreplaced: PAY_B\ncreated the file (mode 0600)\n" {
+		t.Fatalf("got %q", text(res))
+	}
+}
+
 func TestBridgeRequestSecretsOldHub(t *testing.T) {
 	res := callTool(t, BuildBridgeServer(fakeHub(t, nil, "")), "request-secrets", map[string]any{"server": "vis", "path": "/srv/.env", "keys": []string{"A"}})
 	if !res.IsError || !strings.Contains(text(res), "older than this bridge") || !strings.Contains(text(res), "restart the app") {

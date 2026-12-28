@@ -24,7 +24,7 @@ func decided(d *fakeDoor) string { d.mu.Lock(); defer d.mu.Unlock(); return d.pa
 func TestColumnOpensItselfAndAllowWaits(t *testing.T) {
 	a, tt, c, d := colApp(t)
 	note(t, a, tt, "pending", map[string]any{"request": reqN("r1", "box", "echo approved")})
-	if !tt.HasText("echo approved") || !tt.HasText("Commands wait for you unless their host is on auto-allow. Enter in a request denies; Allow takes a mouse click.") {
+	if !tt.HasText("echo approved") || !tt.HasText("Commands wait for you unless their host is on auto-allow. Enter in the reason field denies; Allow takes a mouse click.") {
 		t.Fatal(tt.Texts())
 	}
 	_ = tt.Click("Allow")

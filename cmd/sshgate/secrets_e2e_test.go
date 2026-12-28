@@ -134,7 +134,7 @@ func TestEndToEndRequestSecretsLeaksNothing(t *testing.T) {
 		}
 		err := ui.Call(ctx, "decide", map[string]any{"id": id, "outcome": "allowed", "values": map[string]string{a: first, b: "marker-refused '"}}, nil)
 		if err == nil {
-			t.Fatal("a value that needs quoting was taken")
+			t.Fatal("a value holding a quote was taken")
 		}
 		if err := ui.Call(ctx, "decide", map[string]any{"id": id, "outcome": "allowed", "values": map[string]string{a: first, b: second}}, nil); err != nil {
 			t.Fatal(err)
@@ -157,6 +157,27 @@ func TestEndToEndRequestSecretsLeaksNothing(t *testing.T) {
 		t.Fatalf("file %q", b)
 	}
 
+	// A replacement, with a value that is quoted, and a created file.
+	res = run("PAY_PUBLIC_KEY", "PAY_NEW", "marker five", "marker-six")
+	if txt := res.Content[0].(*mcp.TextContent).Text; res.IsError || txt != "wrote 2 keys to /home/.env\nadded: PAY_NEW\nreplaced: PAY_PUBLIC_KEY\n" {
+		t.Fatalf("answer %q", txt)
+	}
+	const replaced = "A=1\nPAY_PRIVATE_KEY=marker-two\nPAY_PUBLIC_KEY='marker five'\nPAY_NEW=marker-six\n"
+	if b, _ := os.ReadFile(env); string(b) != replaced {
+		t.Fatalf("file %q", b)
+	}
+	if err := os.Remove(env); err != nil {
+		t.Fatal(err)
+	}
+	res = run("MADE_A", "MADE_B", "marker-seven", "marker-eight")
+	if txt := res.Content[0].(*mcp.TextContent).Text; res.IsError || txt != "wrote 2 keys to /home/.env\nadded: MADE_A, MADE_B\ncreated the file (mode 0600)\n" {
+		t.Fatalf("answer %q", txt)
+	}
+	const want2 = "MADE_A=marker-seven\nMADE_B=marker-eight\n"
+	if b, _ := os.ReadFile(env); string(b) != want2 {
+		t.Fatalf("created file %q", b)
+	}
+
 	// The failed run: the server quotes what it was sent in its error.
 	quoted := make(chan bool, 1)
 	srv.FailSFTPWrite(func(b []byte) error {
@@ -170,7 +191,7 @@ func TestEndToEndRequestSecretsLeaksNothing(t *testing.T) {
 	if !<-quoted {
 		t.Fatal("the failing write did not carry the values")
 	}
-	if b, _ := os.ReadFile(env); string(b) != want {
+	if b, _ := os.ReadFile(env); string(b) != want2 {
 		t.Fatalf("file after the failed run %q", b)
 	}
 
@@ -198,7 +219,7 @@ func TestEndToEndRequestSecretsLeaksNothing(t *testing.T) {
 			t.Errorf("%s holds a value: %s", name, p.text)
 		}
 	}
-	if n := strings.Count(audit(), `"action":"secrets"`); n != 2 {
-		t.Errorf("%d audit records, want 2", n)
+	if n := strings.Count(audit(), `"action":"secrets"`); n != 4 {
+		t.Errorf("%d audit records, want 4", n)
 	}
 }

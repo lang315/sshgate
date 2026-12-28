@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/lang315/sshgate/internal/broker"
 	"github.com/lang315/sshgate/internal/config"
+	"github.com/lang315/sshgate/internal/files"
 	"github.com/lang315/sshgate/internal/rpc"
 	"github.com/lang315/sshgate/internal/sshx/sshtest"
 )
@@ -60,8 +62,8 @@ func setSuPassword(f *config.File, mk []byte) error {
 }
 
 type secretsReply struct {
-	added []string
-	err   error
+	files.EnvResult
+	err error
 }
 
 // ask sends requestSecrets and returns once it is pending.
@@ -70,12 +72,10 @@ func (fx secretsFixture) ask(t *testing.T, server, id string, keys ...string) (b
 	n := len(fx.h.Broker().Pending())
 	c := make(chan secretsReply, 1)
 	go func() {
-		var out struct {
-			Added []string `json:"added"`
-		}
+		var out files.EnvResult
 		err := fx.mcp.Call(context.Background(), "requestSecrets", map[string]any{"requestId": id, "client": "agent", "server": server,
 			"path": "/home/.env", "keys": keys, "description": "payment keys"}, &out)
-		c <- secretsReply{out.Added, err}
+		c <- secretsReply{out, err}
 	}()
 	waitPending(t, fx.h.Broker(), n+1)
 	return fx.h.Broker().Pending()[n], c
@@ -114,7 +114,7 @@ func TestSecretsWritten(t *testing.T) {
 	if err := fx.decide(map[string]any{"id": req.ID, "outcome": "allowed", "values": map[string]string{"PAY_A": "a1", "PAY_B": "b1"}}); err != nil {
 		t.Fatal(err)
 	}
-	if r := reply(t, c); r.err != nil || !slices.Equal(r.added, []string{"PAY_A", "PAY_B"}) {
+	if r := reply(t, c); r.err != nil || !slices.Equal(r.Added, []string{"PAY_A", "PAY_B"}) {
 		t.Fatalf("reply %+v", r)
 	}
 	fx.wantEnv(t, "A=1\nPAY_A=a1\nPAY_B=b1\n")
@@ -127,6 +127,40 @@ func TestSecretsWritten(t *testing.T) {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("audit lacks %s: %s", want, raw)
 		}
+	}
+}
+
+// A key that is there is replaced and a missing file is created; the reply
+// says which, and the audit holds neither the old value nor the new one.
+func TestSecretsReplacedAndCreated(t *testing.T) {
+	fx := secretsHub(t)
+	allow := func(values map[string]string) files.EnvResult {
+		req, c := fx.ask(t, "fs", "", slices.Sorted(maps.Keys(values))...)
+		if err := fx.decide(map[string]any{"id": req.ID, "outcome": "allowed", "values": values}); err != nil {
+			t.Fatal(err)
+		}
+		r := reply(t, c)
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		return r.EnvResult
+	}
+	r := allow(map[string]string{"A": "marker a", "NEW": "marker-new"})
+	if r.Created || !slices.Equal(r.Replaced, []string{"A"}) || !slices.Equal(r.Added, []string{"NEW"}) {
+		t.Fatalf("result %+v", r)
+	}
+	fx.wantEnv(t, "A='marker a'\nNEW=marker-new\n")
+	if err := os.Remove(fx.env); err != nil {
+		t.Fatal(err)
+	}
+	r = allow(map[string]string{"A": "marker-made"})
+	if !r.Created || !slices.Equal(r.Added, []string{"A"}) || len(r.Replaced) != 0 {
+		t.Fatalf("result %+v", r)
+	}
+	fx.wantEnv(t, "A=marker-made\n")
+	raw, _ := json.Marshal(fileRecords(t, fx.store))
+	if strings.Contains(string(raw), "marker") {
+		t.Fatalf("audit holds a value: %s", raw)
 	}
 }
 
@@ -358,7 +392,11 @@ func TestSecretsFailuresTheAISees(t *testing.T) {
 		}
 		return reply(t, c)
 	}
-	if r := allow("A"); r.err == nil || r.err.Error() != "A is already in the file" {
+	if err := os.WriteFile(fx.env, []byte("A='open\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const refused = "A opens a quote that does not close on its line"
+	if r := allow("A"); r.err == nil || r.err.Error() != refused {
 		t.Fatalf("reply %v", r.err)
 	}
 	old := secretsWriteTimeout
@@ -368,9 +406,9 @@ func TestSecretsFailuresTheAISees(t *testing.T) {
 	if r := allow("KEY"); r.err == nil || !strings.Contains(r.err.Error(), "timed out") {
 		t.Fatalf("reply %v", r.err)
 	}
-	fx.wantEnv(t, "A=1\n")
+	fx.wantEnv(t, "A='open\n")
 	recs := fileRecords(t, fx.store)
-	if len(recs) != 2 || recs[0]["outcome"] != "error" || recs[0]["reason"] != "A is already in the file" || recs[1]["outcome"] != "error" {
+	if len(recs) != 2 || recs[0]["outcome"] != "error" || recs[0]["reason"] != refused || recs[1]["outcome"] != "error" {
 		t.Fatalf("audit %v", recs)
 	}
 }

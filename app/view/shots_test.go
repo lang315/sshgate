@@ -175,6 +175,7 @@ func TestShots(t *testing.T) {
 		tt.SetSize(1000, 800)
 		tt.flush()
 		typeInto(t, tt, "PAY_PUBLIC_KEY for build", "made-up-value")
+		typeInto(t, tt, "PAY_PRIVATE_KEY for build", "made up value") // shows the quoting note
 		adv(tt, c, time.Second)
 		return tt
 	})

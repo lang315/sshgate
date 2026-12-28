@@ -112,10 +112,17 @@ func ValidateEnvValue(v string) error {
 	if _, _, bad := forbiddenRune(v); bad {
 		return errors.New("the value holds a line break or another control or format character")
 	}
-	for _, r := range v {
-		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./:@%+=,", r) {
-			return errors.New("the value holds a character that needs quoting, which is not supported yet; only letters, digits and _-./:@%+=, are")
-		}
+	if strings.ContainsRune(v, '\'') {
+		return errors.New("the value holds a single quote, which cannot be written")
 	}
 	return nil
+}
+
+// EnvQuoted reports whether a value goes into the file in single quotes. The
+// app has the same rule for the card's note (model.EnvQuoted); their test
+// tables must stay the same.
+func EnvQuoted(v string) bool {
+	return !strings.Contains(v, "'") && strings.ContainsFunc(v, func(r rune) bool {
+		return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./:@%+=,", r)
+	})
 }

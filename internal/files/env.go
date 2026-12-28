@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"slices"
 	"strings"
 
@@ -27,23 +28,27 @@ type EnvError string
 func (e EnvError) Error() string { return string(e) }
 
 const (
-	ErrEnvSymlink    EnvError = "the path is a symlink; name the real file"
-	ErrEnvNotRegular EnvError = "the path is not a regular file"
-	ErrEnvMissing    EnvError = "the file or its folder does not exist"
-	ErrEnvPermission EnvError = "the login user has no permission to read and write the file"
-	ErrEnvTooLarge   EnvError = "the file is, or would become, larger than 32 KiB"
-	ErrEnvBinary     EnvError = "the file holds a NUL byte, so it is not a text file"
-	ErrEnvChanged    EnvError = "the file changed while it was being opened; try again"
+	ErrEnvSymlink          EnvError = "the path is a symlink; name the real file"
+	ErrEnvNotRegular       EnvError = "the path is not a regular file"
+	ErrEnvNoFolder         EnvError = "the file's folder does not exist"
+	ErrEnvPermission       EnvError = "the login user has no permission to read and write the file"
+	ErrEnvCreatePermission EnvError = "the login user has no permission to create the file in its folder"
+	ErrEnvStaging          EnvError = "a private staging folder cannot be made beside the file, so it was not created"
+	ErrEnvTooLarge         EnvError = "the file is, or would become, larger than 32 KiB"
+	ErrEnvBinary           EnvError = "the file holds a NUL byte, so it is not a text file"
+	ErrEnvChanged          EnvError = "the file changed while it was being opened or created; try again"
 )
 
 // EnvResult is what SetEnv did: key names, never values.
 type EnvResult struct {
-	Added []string `json:"added"` // sorted
+	Added    []string `json:"added"`    // sorted
+	Replaced []string `json:"replaced"` // sorted
+	Created  bool     `json:"created"`
 }
 
-// SetEnv adds values to the existing .env-style file at p, in place, so it
-// keeps its owner, mode, inode and other lines. A key that is already there
-// is refused. No error it returns holds a value.
+// SetEnv sets values in the .env-style file at p. An existing file is written
+// in place, so it keeps its owner, mode, inode and other lines; a missing one
+// is created with mode 0600. No error it returns holds a value.
 func SetEnv(ctx context.Context, c *sftp.Client, p string, values map[string]string) (EnvResult, error) {
 	for k, v := range values {
 		if err := config.ValidateEnvValue(v); err != nil {
@@ -52,6 +57,8 @@ func SetEnv(ctx context.Context, c *sftp.Client, p string, values map[string]str
 	}
 	fi, err := c.Lstat(p)
 	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return createEnv(ctx, c, p, values)
 	case err != nil:
 		return EnvResult{}, envErr(err)
 	case fi.Mode()&fs.ModeSymlink != 0:
@@ -75,7 +82,7 @@ func SetEnv(ctx context.Context, c *sftp.Client, p string, values map[string]str
 	if err != nil {
 		return EnvResult{}, envErr(err)
 	}
-	text, added, err := addEnv(string(old), values)
+	text, res, err := editEnv(string(old), values)
 	if err != nil {
 		return EnvResult{}, err
 	}
@@ -92,53 +99,151 @@ func SetEnv(ctx context.Context, c *sftp.Client, p string, values map[string]str
 	if err := f.Close(); err != nil {
 		return EnvResult{}, writeErr(err)
 	}
-	return EnvResult{Added: added}, nil
+	return res, nil
 }
 
-// addEnv returns old with values appended, and the keys in the order written.
-func addEnv(old string, values map[string]string) (string, []string, error) {
+// createEnv writes a new file inside a 0700 staging folder and moves it to p
+// without replacing, so the values are at no time in a file others can open.
+func createEnv(ctx context.Context, c *sftp.Client, p string, values map[string]string) (EnvResult, error) {
+	text, res, err := editEnv("", values)
+	if err != nil {
+		return EnvResult{}, err
+	}
+	res.Created = true
+	stage := path.Join(path.Dir(p), partName(path.Base(p)))
+	if err := c.Mkdir(stage); err != nil {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return EnvResult{}, ErrEnvNoFolder
+		case errors.Is(err, fs.ErrPermission):
+			return EnvResult{}, ErrEnvCreatePermission
+		}
+		return EnvResult{}, ErrEnvStaging
+	}
+	part := path.Join(stage, "data")
+	defer c.RemoveDirectory(stage)
+	defer c.Remove(part) // runs first; finds nothing once the file has moved
+	if err := makePrivate(c, stage); err != nil {
+		return EnvResult{}, ErrEnvStaging
+	}
+	f, err := c.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return EnvResult{}, envErr(err)
+	}
+	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return EnvResult{}, envErr(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return EnvResult{}, err
+	}
+	if _, err := f.Write([]byte(text)); err != nil {
+		return EnvResult{}, writeErr(err)
+	}
+	if err := f.Close(); err != nil {
+		return EnvResult{}, writeErr(err)
+	}
+	switch err := commitRemote(c, part, p, false); {
+	case errors.Is(err, errAppeared), errors.Is(err, errSymlinkDest):
+		return EnvResult{}, ErrEnvChanged
+	case err != nil:
+		return EnvResult{}, writeErr(err)
+	}
+	return res, nil
+}
+
+// editEnv returns old with values set: a key's line is replaced where it
+// stands, and the other keys go at the end.
+func editEnv(old string, values map[string]string) (string, EnvResult, error) {
+	var res EnvResult
 	if len(old) > maxEnvFile {
-		return "", nil, ErrEnvTooLarge
+		return "", res, ErrEnvTooLarge
 	}
 	if strings.ContainsRune(old, 0) {
-		return "", nil, ErrEnvBinary
-	}
-	for line := range strings.SplitSeq(strings.TrimPrefix(old, "\ufeff"), "\n") {
-		if _, ok := values[envKey(line)]; ok {
-			return "", nil, EnvError(envKey(line) + " is already in the file")
-		}
+		return "", res, ErrEnvBinary
 	}
 	eol := "\n"
 	if i := strings.LastIndexByte(old, '\n'); i > 0 && old[i-1] == '\r' { // as the last line that has one
 		eol = "\r\n"
 	}
-	var b strings.Builder
-	b.WriteString(old)
-	if old != "" && !strings.HasSuffix(old, "\n") {
-		b.WriteString(eol)
+	body := strings.TrimPrefix(old, "\ufeff")
+	bom := old[:len(old)-len(body)]
+	lines := strings.Split(body, "\n")
+	seen := map[string]bool{}
+	for i, line := range lines {
+		text := strings.TrimSuffix(line, "\r")
+		prefix, k, rest := envLine(text)
+		v, ok := values[k]
+		if !ok {
+			continue
+		}
+		if seen[k] {
+			return "", res, EnvError(k + " is set twice in the file")
+		}
+		seen[k] = true
+		if openQuote(rest) {
+			return "", res, EnvError(k + " opens a quote that does not close on its line")
+		}
+		lines[i] = prefix + envAssign(k, v) + line[len(text):]
 	}
-	keys := slices.Sorted(maps.Keys(values))
-	for _, k := range keys {
-		b.WriteString(k + "=" + values[k] + eol)
+	var b strings.Builder
+	b.WriteString(bom + strings.Join(lines, "\n"))
+	for _, k := range slices.Sorted(maps.Keys(values)) {
+		if seen[k] {
+			res.Replaced = append(res.Replaced, k)
+			continue
+		}
+		if len(res.Added) == 0 && old != "" && !strings.HasSuffix(old, "\n") {
+			b.WriteString(eol)
+		}
+		res.Added = append(res.Added, k)
+		b.WriteString(envAssign(k, values[k]) + eol)
 	}
 	if b.Len() > maxEnvFile {
-		return "", nil, ErrEnvTooLarge
+		return "", EnvResult{}, ErrEnvTooLarge
 	}
-	return b.String(), keys, nil
+	return b.String(), res, nil
 }
 
-// envKey is the key a line sets, after leading blanks and "export "; for a
-// comment or any other line it is no valid key name.
-func envKey(line string) string {
-	line = strings.TrimLeft(line, " \t")
-	if rest, ok := strings.CutPrefix(line, "export "); ok {
-		line = strings.TrimLeft(rest, " \t")
+func envAssign(k, v string) string {
+	if config.EnvQuoted(v) {
+		v = "'" + v + "'"
 	}
-	k, _, ok := strings.Cut(line, "=")
+	return k + "=" + v
+}
+
+// envLine splits a line that sets a key into the leading blanks and "export ",
+// the key, and what follows the "=". For a comment or any other line the key
+// is no valid key name.
+func envLine(line string) (prefix, key, rest string) {
+	s := strings.TrimLeft(line, " \t")
+	if after, ok := strings.CutPrefix(s, "export "); ok {
+		s = strings.TrimLeft(after, " \t")
+	}
+	k, rest, ok := strings.Cut(s, "=")
 	if !ok {
-		return ""
+		return "", "", ""
 	}
-	return k
+	return line[:len(line)-len(s)], strings.TrimRight(k, " \t"), rest
+}
+
+// openQuote reports whether a value starts a quote that the line does not end:
+// replacing its first line would leave the rest of it behind. A backslash
+// escapes a double quote only, as in a shell.
+func openQuote(v string) bool {
+	v = strings.TrimLeft(v, " \t")
+	if v == "" || (v[0] != '\'' && v[0] != '"') {
+		return false
+	}
+	for i := 1; i < len(v); i++ {
+		switch {
+		case v[i] == '\\' && v[0] == '"':
+			i++
+		case v[i] == v[0]:
+			return false
+		}
+	}
+	return true
 }
 
 func envErr(err error) error {
@@ -146,7 +251,7 @@ func envErr(err error) error {
 	case errors.Is(err, fs.ErrPermission):
 		return ErrEnvPermission
 	case errors.Is(err, fs.ErrNotExist):
-		return ErrEnvMissing
+		return ErrEnvChanged // it was there a moment ago
 	}
 	return err
 }
