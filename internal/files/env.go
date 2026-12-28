@@ -128,11 +128,11 @@ func createEnv(ctx context.Context, c *sftp.Client, p string, values map[string]
 	}
 	f, err := c.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {
-		return EnvResult{}, envErr(err)
+		return EnvResult{}, ErrEnvStaging
 	}
 	defer f.Close()
 	if err := f.Chmod(0o600); err != nil {
-		return EnvResult{}, envErr(err)
+		return EnvResult{}, ErrEnvStaging
 	}
 	if err := ctx.Err(); err != nil {
 		return EnvResult{}, err
@@ -217,7 +217,7 @@ func envAssign(k, v string) string {
 // is no valid key name.
 func envLine(line string) (prefix, key, rest string) {
 	s := strings.TrimLeft(line, " \t")
-	if after, ok := strings.CutPrefix(s, "export "); ok {
+	if after, ok := strings.CutPrefix(s, "export"); ok && after != "" && (after[0] == ' ' || after[0] == '\t') {
 		s = strings.TrimLeft(after, " \t")
 	}
 	k, rest, ok := strings.Cut(s, "=")

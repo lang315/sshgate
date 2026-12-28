@@ -177,6 +177,7 @@ func TestSetEnvReplaces(t *testing.T) {
 	}{
 		"in place":               {"A=1\nKEY=old\nB=2\n", "A=1\nKEY=new\nB=2\n", nil, []string{"KEY"}},
 		"spaces and export kept": {"  export  KEY=old\n", "  export  KEY=new\n", nil, []string{"KEY"}},
+		"export and a tab":       {"export\tKEY=old\n", "export\tKEY=new\n", nil, []string{"KEY"}},
 		"blanks around =":        {"KEY = old\nA=1\n", "KEY=new\nA=1\n", nil, []string{"KEY"}},
 		"tabs around =":          {"\texport KEY\t=\told # note\n", "\texport KEY=new\n", nil, []string{"KEY"}},
 		"commented line stays":   {"# KEY=old\nKEY=old\n", "# KEY=old\nKEY=new\n", nil, []string{"KEY"}},
@@ -254,19 +255,19 @@ func TestSetEnvCreateLeavesNothingBehind(t *testing.T) {
 		t.Skip("needs folder permissions")
 	}
 	for name, tc := range map[string]struct {
-		break_ func(*sshtest.Server, string)
-		want   error
+		sabotage func(*sshtest.Server, string)
+		want     error
 	}{
-		"no staging folder": {break_: func(s *sshtest.Server, _ string) { s.DenySFTP("Mkdir") }, want: ErrEnvStaging},
-		"read-only folder": {break_: func(_ *sshtest.Server, home string) {
+		"no staging folder": {sabotage: func(s *sshtest.Server, _ string) { s.DenySFTP("Mkdir") }, want: ErrEnvStaging},
+		"read-only folder": {sabotage: func(_ *sshtest.Server, home string) {
 			os.Chmod(home, 0o500)
 			t.Cleanup(func() { os.Chmod(home, 0o700) })
 		}, want: ErrEnvCreatePermission},
-		"chmod refused": {break_: func(s *sshtest.Server, _ string) { s.DenySFTP("Setstat") }},
-		"write fails": {break_: func(s *sshtest.Server, _ string) {
+		"chmod refused": {sabotage: func(s *sshtest.Server, _ string) { s.DenySFTP("Setstat") }},
+		"write fails": {sabotage: func(s *sshtest.Server, _ string) {
 			s.FailSFTPWrite(func(b []byte) error { return fmt.Errorf("cannot write %q", b) })
 		}},
-		"the file appeared meanwhile": {break_: func(s *sshtest.Server, home string) {
+		"the file appeared meanwhile": {sabotage: func(s *sshtest.Server, home string) {
 			s.FailSFTPWrite(func([]byte) error {
 				return os.WriteFile(filepath.Join(home, ".env"), []byte("THEIRS=1\n"), 0o600)
 			})
@@ -275,7 +276,7 @@ func TestSetEnvCreateLeavesNothingBehind(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c, s, root := remote(t)
 			home := filepath.Join(root, "home")
-			tc.break_(s, home)
+			tc.sabotage(s, home)
 			_, err := SetEnv(context.Background(), c, "/home/.env", map[string]string{"KEY": "marker-value"})
 			if err == nil || (tc.want != nil && err != tc.want) || strings.Contains(err.Error(), "marker") {
 				t.Fatalf("err = %v", err)
