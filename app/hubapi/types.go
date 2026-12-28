@@ -1,4 +1,4 @@
-// Package hubapi is the typed side of sshgate hub's UI door (protocol 16)
+// Package hubapi is the typed side of sshgate hub's UI door (protocol 17)
 // that the desktop app's screens use.
 package hubapi
 

@@ -19,6 +19,10 @@ import (
 // plain scanned line, used for pipes and tests.
 var ReadPassword func() (string, error)
 
+// cliSecretsMsg answers a and s on a secrets request: there is no safe place
+// to type values here.
+const cliSecretsMsg = "typing secrets needs the desktop app; d denies this request"
+
 // RunCLIApprover is the terminal stand-in for the Electron approval panel.
 // It exercises the same broker the UI door will use. It returns when ctx is
 // cancelled, in is exhausted, or the user types "q".
@@ -56,6 +60,10 @@ func RunCLIApprover(ctx context.Context, h *Hub, in io.Reader, out io.Writer) er
 		switch cmd {
 		case "a":
 			if r, _, ok := resolveTarget(out, pend, rest, false); ok {
+				if r.Secrets != nil {
+					fmt.Fprintln(out, cliSecretsMsg)
+					break
+				}
 				h.broker.Decide(r.ID, broker.Decision{Outcome: broker.Allowed})
 			}
 		case "d":
@@ -64,6 +72,10 @@ func RunCLIApprover(ctx context.Context, h *Hub, in io.Reader, out io.Writer) er
 			}
 		case "s":
 			if r, _, ok := resolveTarget(out, pend, rest, false); ok {
+				if r.Secrets != nil {
+					fmt.Fprintln(out, cliSecretsMsg)
+					break
+				}
 				if r.Stdin != "" {
 					fmt.Fprintln(out, broker.ErrSendToTabStdin)
 					break
@@ -240,6 +252,8 @@ func printRequest(out io.Writer, r broker.Request) {
 		if tr.Overwrite {
 			fmt.Fprintln(out, "overwrite: yes")
 		}
+	} else if s := r.Secrets; s != nil {
+		fmt.Fprintf(out, "secrets to type, not shown to the AI:\nfile   : %s\nkeys   : %s\n", s.Path, strings.Join(s.Keys, ", "))
 	} else {
 		fmt.Fprintf(out, "command: %s\n", r.Command)
 	}

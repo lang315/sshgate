@@ -155,6 +155,26 @@ func serveMCPConn(ctx context.Context, conn net.Conn, h *Hub) {
 	}
 	s.HandleRequest("upload", transfer(files.OpUpload))
 	s.HandleRequest("download", transfer(files.OpDownload))
+	s.HandleRequest("requestSecrets", func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p struct {
+			RequestID   string   `json:"requestId"`
+			Client      string   `json:"client"`
+			Server      string   `json:"server"`
+			Path        string   `json:"path"`
+			Keys        []string `json:"keys"`
+			Description string   `json:"description"`
+		}
+		if err := strictParams(raw, &p, "requestId", "client", "server", "path", "keys", "description"); err != nil {
+			return nil, err
+		}
+		reqCtx, release, err := track(ctx, p.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		reload()
+		return h.RequestSecrets(reqCtx, SecretsRequest{Client: p.Client, Server: p.Server, Path: p.Path, Keys: p.Keys, Description: p.Description})
+	})
 	// cancel may arrive as a notification, which runs on the read loop: it
 	// only takes a mutex and calls a CancelFunc, so it never blocks.
 	s.Handle("cancel", func(_ context.Context, raw json.RawMessage) (any, error) {

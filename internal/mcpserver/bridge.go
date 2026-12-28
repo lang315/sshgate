@@ -153,6 +153,13 @@ type bridgeDownloadInput struct {
 	TimeoutSec  int      `json:"timeoutSec,omitempty" jsonschema:"transfer timeout in seconds, 1-3600, default 600"`
 }
 
+type bridgeSecretsInput struct {
+	Server      string   `json:"server" jsonschema:"connection name from list-servers"`
+	Path        string   `json:"path" jsonschema:"existing .env-style file (KEY=value lines) on the server, absolute path; not a symlink"`
+	Keys        []string `json:"keys" jsonschema:"names of the keys to ask for, 1 to 20, such as PAY_PRIVATE_KEY; names only, never values"`
+	Description string   `json:"description,omitempty" jsonschema:"one sentence on what the secrets are for and where the user finds them; shown to the user (marked unverified) and recorded in the audit log; at most 500 bytes"`
+}
+
 type transferRefusal struct {
 	Path  string         `json:"path"`
 	Kinds map[string]int `json:"kinds"`
@@ -205,6 +212,8 @@ func layoutTransfer(op string, r transferOut) string {
 }
 
 const transferOld = "The running sshgate app is older than this bridge and does not support file transfer; restart the app"
+
+const secretsOld = "The running sshgate app is older than this bridge and does not support request-secrets; restart the app"
 
 // bridgeDoor makes door calls, each on a fresh connection.
 type bridgeDoor struct {
@@ -338,6 +347,26 @@ func BuildBridgeServer(dial func(ctx context.Context) (net.Conn, error)) *mcp.Se
 		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeDownloadInput) (*mcp.CallToolResult, any, error) {
 			return transfer(ctx, req, "download", in.Server, in.Description, in.Overwrite, in.TimeoutSec,
 				map[string]any{"remote": in.Remote, "local": []string{in.Local}})
+		})
+	mcp.AddTool(s, &mcp.Tool{Name: "request-secrets", Description: "Ask the user for secrets (API keys, passwords, tokens) and have sshgate write them into a .env-style file on a saved SSH server. " +
+		"Use this instead of asking for secrets in chat or telling the user to edit the file: the user types the values into the sshgate desktop app, and you get back only the names of the keys written. " +
+		"Do not read the values back afterwards. A running app usually needs a restart before it sees them. " +
+		"Each call names one server and one file and always waits for the user, up to 15 minutes; auto-allow never answers it. " +
+		"For now it only adds new keys to a file that already exists: a key already in the file, and a missing file, are refused and nothing is changed. " +
+		"The login user must be able to write the file (no sudo). Not available on servers configured with a su password."},
+		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeSecretsInput) (*mcp.CallToolResult, any, error) {
+			res, err := withHub(ctx, func(c *rpc.Client) (*mcp.CallToolResult, error) {
+				var out struct {
+					Added []string `json:"added"`
+				}
+				if r := callHub(ctx, req, c, "requestSecrets", map[string]any{"requestId": randID(), "client": clientName(req), "server": in.Server,
+					"path": in.Path, "keys": in.Keys, "description": in.Description}, &out, secretsOld); r != nil {
+					return r, nil
+				}
+				n := len(out.Added)
+				return textOK(fmt.Sprintf("wrote %d %s to %s\nadded: %s\n", n, plural(n, "key", "keys"), in.Path, strings.Join(out.Added, ", "))), nil
+			})
+			return res, nil, err
 		})
 	mcp.AddTool(s, &mcp.Tool{Name: "git-push", Description: gitPushDescription},
 		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeGitPushInput) (*mcp.CallToolResult, any, error) {

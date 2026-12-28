@@ -2,14 +2,14 @@
 
 ## What this is
 
-`sshgate`: a single Go binary, three modes. `sshgate --host=...` is a standalone MCP stdio server exposing `exec`, `sudo-exec`, and `list-servers` over one CLI-configured connection; it never touches the on-disk vault. Without `--host`, `sshgate` is a stateless bridge that forwards those three tools plus `upload` and `download` (five), and offers `git-push` and `run-ci` built on two of them, over stdio to `sshgate hub`, a separate process that owns the vault, the SSH connections, and an approval `broker` that blocks every AI-issued command on a human decision by default, unless the AI-issued command's host has an auto-allow grant (plain exec by default, or sudo-exec and root hosts with a per-host opt-in); the native mygo app in `app/` is the UI-door client, on macOS only (installed in `/Applications`); Windows and Linux have no desktop app (plan `2026-11-02-retire-electron.md`); `sshgate hub --cli` is a terminal stand-in for the same role, for headless use. `sshgate inbound <name>` is the forced command of an Inbound SSH `authorized_keys` line, run by sshd and never by hand. `sshgate web` only fails with a pointer to the app; there is no browser config UI.
+`sshgate`: a single Go binary, three modes. `sshgate --host=...` is a standalone MCP stdio server exposing `exec`, `sudo-exec`, and `list-servers` over one CLI-configured connection; it never touches the on-disk vault. Without `--host`, `sshgate` is a stateless bridge that forwards those three tools plus `upload`, `download` and `request-secrets` (six), and offers `git-push` and `run-ci` built on `upload` and `exec`, over stdio to `sshgate hub`, a separate process that owns the vault, the SSH connections, and an approval `broker` that blocks every AI-issued command on a human decision by default, unless the AI-issued command's host has an auto-allow grant (plain exec by default, or sudo-exec and root hosts with a per-host opt-in); the native mygo app in `app/` is the UI-door client, on macOS only (installed in `/Applications`); Windows and Linux have no desktop app (plan `2026-11-02-retire-electron.md`); `sshgate hub --cli` is a terminal stand-in for the same role, for headless use. `sshgate inbound <name>` is the forced command of an Inbound SSH `authorized_keys` line, run by sshd and never by hand. `sshgate web` only fails with a pointer to the app; there is no browser config UI.
 
 ## Commands
 
 ```bash
 go build -o sshgate ./cmd/sshgate        # binary is gitignored
 go test -short ./...                     # unit tests only; skips SSH integration tests
-go test ./...                            # also runs internal/sshx integration tests (needs Docker, via testcontainers)
+go test ./...                            # also runs the internal/sshx and internal/files integration tests (needs Docker, via testcontainers)
 go test -race ./...                      # same, with the race detector; what CI runs (CI also runs `go test -race -short ./...` on windows-latest)
 go test ./internal/sshx -run TestExecEcho -v   # single test
 go vet ./...
@@ -30,6 +30,7 @@ Each area has a rule file that loads by itself when Claude reads or edits a file
 - the UI and MCP doors, the bridge, `git-push`, `run-ci`, `Hub.Unlock`: `.claude/rules/hub-doors.md`
 - `Hub.Exec` order, the broker, redaction and the output cap: `.claude/rules/hub-exec.md`
 - AI `upload`/`download` (`Hub.Transfer`): `.claude/rules/ai-transfer.md`
+- `request-secrets` (`Hub.RequestSecrets`, `files.SetEnv`, `decide` with `values`): `.claude/rules/request-secrets.md`
 - auto-allow grants, soft lock, the soft-lock limit: `.claude/rules/auto-allow.md`
 - `vault.create`, `servers.save`/`delete`/`forgetHostKey`, `import.*`: `.claude/rules/host-writes.md`
 - `servers.reveal` and the app's Show button: `.claude/rules/reveal.md`

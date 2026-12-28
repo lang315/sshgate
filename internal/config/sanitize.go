@@ -96,3 +96,26 @@ func ValidateStdin(s string) error {
 	}
 	return nil
 }
+
+// MaxEnvValue bounds one value request-secrets writes.
+const MaxEnvValue = 8 << 10
+
+// ValidateEnvValue checks a value a human typed for a .env file. Its errors
+// never quote the value.
+func ValidateEnvValue(v string) error {
+	if v == "" {
+		return errors.New("the value is empty")
+	}
+	if len(v) > MaxEnvValue {
+		return fmt.Errorf("the value is too long (max %d bytes)", MaxEnvValue)
+	}
+	if _, _, bad := forbiddenRune(v); bad {
+		return errors.New("the value holds a line break or another control or format character")
+	}
+	for _, r := range v {
+		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./:@%+=,", r) {
+			return errors.New("the value holds a character that needs quoting, which is not supported yet; only letters, digits and _-./:@%+=, are")
+		}
+	}
+	return nil
+}

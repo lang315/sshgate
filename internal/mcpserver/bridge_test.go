@@ -426,3 +426,31 @@ func TestBridgeDescriptionsWindows(t *testing.T) {
 		t.Errorf("list-servers description: %q", d["list-servers"])
 	}
 }
+
+func TestBridgeRequestSecrets(t *testing.T) {
+	var got map[string]any
+	dial := func(context.Context) (net.Conn, error) {
+		client, server := net.Pipe()
+		s := rpc.NewServer()
+		s.HandleRequest("requestSecrets", func(_ context.Context, raw json.RawMessage) (any, error) {
+			json.Unmarshal(raw, &got)
+			return map[string]any{"added": []string{"PAY_A", "PAY_B"}}, nil
+		})
+		go s.Serve(context.Background(), server, server)
+		return client, nil
+	}
+	res := callTool(t, BuildBridgeServer(dial), "request-secrets", map[string]any{"server": "vis", "path": "/srv/.env", "keys": []string{"PAY_B", "PAY_A"}, "description": "why"})
+	if res.IsError || text(res) != "wrote 2 keys to /srv/.env\nadded: PAY_A, PAY_B\n" {
+		t.Fatalf("got %q", text(res))
+	}
+	if got["server"] != "vis" || got["path"] != "/srv/.env" || got["description"] != "why" || got["client"] != "test-client" || got["requestId"] == "" || len(got["keys"].([]any)) != 2 {
+		t.Fatalf("params %v", got)
+	}
+}
+
+func TestBridgeRequestSecretsOldHub(t *testing.T) {
+	res := callTool(t, BuildBridgeServer(fakeHub(t, nil, "")), "request-secrets", map[string]any{"server": "vis", "path": "/srv/.env", "keys": []string{"A"}})
+	if !res.IsError || !strings.Contains(text(res), "older than this bridge") || !strings.Contains(text(res), "restart the app") {
+		t.Fatalf("got %q", text(res))
+	}
+}

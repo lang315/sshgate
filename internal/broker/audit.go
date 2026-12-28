@@ -64,7 +64,7 @@ type FileRecord struct {
 	Time       time.Time `json:"time"`
 	Kind       string    `json:"kind"`            // always "file"
 	Phase      string    `json:"phase,omitempty"` // start, end; empty for mkdir and rename
-	Action     string    `json:"action"`          // upload, download, delete, mkdir, rename
+	Action     string    `json:"action"`          // upload, download, delete, mkdir, rename, secrets
 	Server     string    `json:"server"`
 	Host       string    `json:"host,omitempty"`
 	Port       int       `json:"port,omitempty"`
@@ -80,7 +80,8 @@ type FileRecord struct {
 	Cancelled  bool      `json:"cancelled,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
 
-	Client      string         `json:"client,omitempty"` // set: an AI transfer (spec 2026-11-02)
+	Keys        []string       `json:"keys,omitempty"`   // secrets: the key names, never a value (spec 2026-12-28)
+	Client      string         `json:"client,omitempty"` // set: an AI transfer (spec 2026-11-02) or secrets request
 	Description string         `json:"description,omitempty"`
 	Outcome     string         `json:"outcome,omitempty"`  // AI transfers: exec's outcome values
 	Approval    string         `json:"approval,omitempty"` // "auto" under a grant

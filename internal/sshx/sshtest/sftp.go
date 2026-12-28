@@ -41,12 +41,6 @@ func (s *Server) serveSFTP(ch ssh.Channel, root string) {
 	rs.Close()
 }
 
-func (h *rootFS) gate() chan struct{} {
-	h.srv.mu.Lock()
-	defer h.srv.mu.Unlock()
-	return h.srv.sftpGate
-}
-
 func (h *rootFS) denied(method string) bool {
 	h.srv.mu.Lock()
 	defer h.srv.mu.Unlock()
@@ -81,6 +75,7 @@ type gated struct {
 	f    *os.File
 	gate chan struct{}
 	done chan struct{} // the server's: a stopped server releases a gated request
+	fail func([]byte) error
 }
 
 func (g gated) ReadAt(b []byte, off int64) (int, error) {
@@ -95,6 +90,11 @@ func (g gated) ReadAt(b []byte, off int64) (int, error) {
 }
 
 func (g gated) WriteAt(b []byte, off int64) (int, error) {
+	if g.fail != nil {
+		if err := g.fail(b); err != nil {
+			return 0, err
+		}
+	}
 	if g.gate != nil {
 		select {
 		case <-g.gate:
@@ -115,7 +115,26 @@ func (h *rootFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gated{f, h.gate(), h.srv.done}, nil
+	return h.gated(f), nil
+}
+
+func (h *rootFS) gated(f *os.File) gated {
+	h.srv.mu.Lock()
+	defer h.srv.mu.Unlock()
+	return gated{f, h.srv.sftpGate, h.srv.done, h.srv.sftpFailWrite}
+}
+
+// OpenFile serves a handle opened for both reading and writing.
+func (h *rootFS) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
+	fl := os.O_RDWR
+	if r.Pflags().Creat {
+		fl |= os.O_CREATE
+	}
+	f, err := h.root.OpenFile(rel(r.Filepath), fl, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return h.gated(f), nil
 }
 
 func (h *rootFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
@@ -133,7 +152,7 @@ func (h *rootFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gated{f, h.gate(), h.srv.done}, nil
+	return h.gated(f), nil
 }
 
 func (h *rootFS) Filecmd(r *sftp.Request) error {
@@ -146,6 +165,16 @@ func (h *rootFS) Filecmd(r *sftp.Request) error {
 		a := r.Attributes()
 		if r.AttrFlags().Permissions {
 			if err := h.root.Chmod(p, a.FileMode()&(fs.ModePerm|fs.ModeSetgid)); err != nil {
+				return err
+			}
+		}
+		if r.AttrFlags().Size {
+			f, err := h.root.OpenFile(p, os.O_WRONLY, 0)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if err := f.Truncate(int64(a.Size)); err != nil {
 				return err
 			}
 		}
