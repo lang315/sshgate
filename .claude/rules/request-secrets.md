@@ -7,6 +7,8 @@ paths:
   - "internal/hub/mcpdoor.go"
   - "internal/hub/uidoor.go"
   - "internal/mcpserver/bridge.go"
+  - "app/view/secrets.go"
+  - "app/view/approvals.go"
 ---
 
 # request-secrets: the AI asks, a human types
@@ -18,3 +20,4 @@ paths:
 - `writeSecrets` uses its own SFTP channel, 30 s (`secretsWriteTimeout`), closed `cancelGrace` after a timeout or cancel, and sits in the job set as an `aiTransfer`, so a server save, delete or forgetHostKey ends it with `ErrServerChanged`.
 - Audit: one `kind: "file"` record, action `secrets`, for every decided or expired request, with `remote: [path]`, `keys` (names), `client`, `description`, `outcome`, `reason`, `waitMs`; validation, lock, su and withdrawn requests write none, and neither does a hub with no vault (unlike exec and transfers).
 - `hub --cli` shows the path and keys and can only deny: `a` and `s` print `cliSecretsMsg`.
+- App card (`app/view/secrets.go`, drawn by `buildItem`): the typed values live only in `dialogs.secrets[id]`, which `prune` (decided, expired, withdrawn, hub stop), the `locked` note and `dropDialogs` drop; never copy them into other state, an error or a log. Write is a mouse-only button under Allow's delay, enabled once every trimmed field is filled, and sends `hubapi.Client.Fill` (the only call that sends `values`); Enter in a field moves to the next. No Send to tab, no Allow, no `AutoFocus`. The audit row says "wrote" only for outcome `allowed`, else "write".

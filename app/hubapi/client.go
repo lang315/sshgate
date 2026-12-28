@@ -59,6 +59,12 @@ func (h *Client) Decide(ctx context.Context, id, outcome, reason string) error {
 	return h.c.Call(ctx, "decide", map[string]string{"id": id, "outcome": outcome, "reason": reason}, nil)
 }
 
+// Fill allows a secrets request with what the person typed, by key. The hub
+// refuses values on any other request.
+func (h *Client) Fill(ctx context.Context, id string, values map[string]string) error {
+	return h.c.Call(ctx, "decide", map[string]any{"id": id, "outcome": Allowed, "values": values}, nil)
+}
+
 func (h *Client) DenyAll(ctx context.Context, reason string) error {
 	return h.c.Call(ctx, "denyAll", map[string]string{"reason": reason}, nil)
 }

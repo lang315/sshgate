@@ -61,9 +61,17 @@ type Request struct {
 	Description string    `json:"description"`
 	Stdin       string    `json:"stdin,omitempty"`
 	Transfer    *Transfer `json:"transfer,omitempty"`
+	Secrets     *Secrets  `json:"secrets,omitempty"`
 	Sudo        bool      `json:"sudo"`
 	TimeoutSec  int       `json:"timeoutSec"`
 	ReceivedAt  time.Time `json:"receivedAt"`
+}
+
+// Secrets is an AI's request for values a person types: which keys, for
+// which .env-style file on the server.
+type Secrets struct {
+	Path string   `json:"path"`
+	Keys []string `json:"keys"`
 }
 
 // Transfer is an AI file transfer; Local paths are relative to Root.

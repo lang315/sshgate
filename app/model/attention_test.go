@@ -59,3 +59,10 @@ func TestPendingCounter(t *testing.T) {
 		t.Fatal(c.Count())
 	}
 }
+
+func TestNotificationTextForSecrets(t *testing.T) {
+	title, body := NotificationText(hubapi.Request{Server: "box", Command: "write 1 secret(s) to /srv/shop/.env", Secrets: &hubapi.Secrets{}})
+	if title != "AI asks for secrets" || body != "box: write 1 secret(s) to /srv/shop/.env" {
+		t.Fatal(title, body)
+	}
+}
