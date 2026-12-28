@@ -168,6 +168,18 @@ func TestShots(t *testing.T) {
 			save(tt, name+suffix)
 		}
 	}
+	each("secrets", 1000, 800, func(bool) *tester {
+		d := &fakeDoor{status: hubapi.Status{HasVault: true}, servers: servers,
+			pending: []hubapi.Request{reqS("s1", "build", "PAY_PUBLIC_KEY", "PAY_PRIVATE_KEY")}}
+		_, tt, c, _ := newApp(t, d)
+		tt.SetSize(1000, 800)
+		tt.flush()
+		typeInto(t, tt, "PAY_PUBLIC_KEY for build", "made-up-value")
+		typeInto(t, tt, "PAY_PRIVATE_KEY for build", "made up value") // shows the quoting note
+		adv(tt, c, time.Second)
+		return tt
+	})
+
 	editS := boxServer
 	editS.AIVisible, editS.HasSuPassword = true, true
 	each("editor", 1000, 1300, func(bool) *tester {

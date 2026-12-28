@@ -1,6 +1,7 @@
 package view
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -155,7 +156,7 @@ func (a *App) buildColumn(c *ui.Context) {
 				a.focusActive()
 			}
 		})
-		ui.Text(c, "Commands wait for you unless their host is on auto-allow. Enter in a request denies; Allow takes a mouse click.").TextColor(t.TextMuted)
+		ui.Text(c, "Commands wait for you unless their host is on auto-allow. Enter in the reason field denies; Allow takes a mouse click.").TextColor(t.TextMuted)
 		ui.Scroll(c).Grow(1).TrackScroll(&col.scroll).Children(func() {
 			ui.Column(c).Gap(10).Bind(&col.listH).Children(func() {
 				if a.denyAllErr != "" {
@@ -217,7 +218,16 @@ func (a *App) buildItem(c *ui.Context, it model.PendingItem, now time.Time) {
 			}
 		})
 		ui.Text(c, model.DisplayText(r.Target)).Font("monospace").TextColor(t.TextMuted)
-		if tr := r.Transfer; tr != nil {
+		var form *secretForm
+		if s := r.Secrets; s != nil {
+			ui.Text(c, "SECRETS").Bold()
+			codeBlock(c, func() { segments(c, model.HighlightNonASCII(s.Path, "")) })
+			if w := model.NonASCIISummary(s.Path, ""); w != "" {
+				ui.Text(c, w).TextColor(t.Warning)
+			}
+			ui.Text(c, "replaces a key that is already there").TextColor(t.Warning)
+			form = a.secretForm(id, len(s.Keys))
+		} else if tr := r.Transfer; tr != nil {
 			src, dst, from := tr.Local, tr.Remote, "from "+tr.Root
 			if tr.Op == "download" {
 				src, dst, from = tr.Remote, tr.Local, "from the server"
@@ -257,7 +267,13 @@ func (a *App) buildItem(c *ui.Context, it model.PendingItem, now time.Time) {
 			ui.Text(c, "AI's description · unverified").TextColor(t.TextMuted)
 			ui.Text(c, model.DisplayText(r.Description)).MaxLines(4)
 		}
-		ui.Text(c, fmt.Sprintf("timeout %ds · client %s (unverified)", r.TimeoutSec, model.DisplayText(r.Client))).TextColor(t.TextMuted)
+		client := fmt.Sprintf("client %s (unverified)", model.DisplayText(r.Client))
+		if form != nil {
+			a.secretFields(c, r, form)
+		} else { // a secrets request's timeout is the write's, not the wait's
+			client = fmt.Sprintf("timeout %ds · %s", r.TimeoutSec, client)
+		}
+		ui.Text(c, client).TextColor(t.TextMuted)
 		in := ui.TextInput(c.Key("why-"+id), reason).Placeholder("Reason (optional)").Label("Reason (optional)").Bind(a.reasonHandle(id))
 		if in.Submitted() {
 			a.decide(id, hubapi.Denied, *reason)
@@ -276,6 +292,14 @@ func (a *App) buildItem(c *ui.Context, it model.PendingItem, now time.Time) {
 			}
 			if deny.Background(fill).Clicked() {
 				a.decide(id, hubapi.Denied, *reason)
+			}
+			if form != nil {
+				values, filled := form.typed(r.Secrets.Keys)
+				enabled := filled && model.ClickAllowed(it, now, a.col.lc.At, busy)
+				if decisionButton(c, "Write", "Write", enabled, toneOk) && model.ClickAllowed(it, a.Now(), a.col.lc.At, a.itemBusy[id]) {
+					a.answer(id, func(h *hubapi.Client) error { return h.Fill(context.Background(), id, values) })
+				}
+				return
 			}
 			sendOK := r.Stdin == "" && r.Transfer == nil && model.ClickAllowed(it, now, a.col.lc.At, busy)
 			send := func() {

@@ -407,11 +407,14 @@ func ServeUIDoor(ctx context.Context, h *Hub, r io.Reader, w io.Writer) error {
 	})
 	req("decide", func(_ context.Context, raw json.RawMessage) (any, error) {
 		var p struct {
-			ID      string `json:"id"`
-			Outcome string `json:"outcome"`
-			Reason  string `json:"reason"`
+			ID      string            `json:"id"`
+			Outcome string            `json:"outcome"`
+			Reason  string            `json:"reason"`
+			Values  map[string]string `json:"values"` // a secrets request's, by key; never in an error
 		}
-		json.Unmarshal(raw, &p)
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, errBadParams
+		}
 		switch broker.Outcome(p.Outcome) {
 		case broker.Allowed, broker.Denied, broker.SentToTab:
 		default:
@@ -421,7 +424,7 @@ func ServeUIDoor(ctx context.Context, h *Hub, r io.Reader, w io.Writer) error {
 		if broker.Outcome(p.Outcome) != broker.Denied && h.Locked() {
 			return nil, ErrLocked
 		}
-		return empty, h.Broker().Decide(p.ID, broker.Decision{Outcome: broker.Outcome(p.Outcome), Reason: p.Reason})
+		return empty, h.Broker().Decide(p.ID, broker.Decision{Outcome: broker.Outcome(p.Outcome), Reason: p.Reason, Values: p.Values})
 	})
 	req("denyAll", func(_ context.Context, raw json.RawMessage) (any, error) {
 		var p struct {

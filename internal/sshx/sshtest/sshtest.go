@@ -35,21 +35,22 @@ type Server struct {
 	stopped            bool // set under mu by stop; no sftp subsystem starts after it
 	cfg                *ssh.ServerConfig
 	hostKey            ssh.PublicKey
-	sftpRoot           string         // "" refuses the sftp subsystem
-	sftpGate           chan struct{}  // nil: ungated; else each SFTP ReadAt/WriteAt takes one value
-	sftpHostile        []string       // names listed in /hostile (see sftp.go)
-	sftpStall          bool           // accept the subsystem request but never serve it
-	sftpOpens          int            // sftp subsystem requests so far
-	sftpStats          int            // SFTP stat and fstat requests so far
-	sftpLive           int            // accepted sftp channels (served or stalled) not yet closed
-	conns              int            // SSH connections that finished the handshake
-	sftpRefuseFrom     int            // 0: off; else requests numbered above sftpRefuseFrom-1 are refused
-	sftpStallFrom      int            // 0: off; else requests numbered above sftpStallFrom-1 are stalled
-	sftpDeny           []string       // FileCmd methods refused with permission denied (see DenySFTP)
-	sftpOnOpen         func(p string) // called with the root-relative path of each file opened for writing
-	mkdirGate          chan struct{}  // nil: ungated; else each Mkdir reply waits for one value (see GateMkdir)
-	refuseFwd          bool           // tcpip-forward always fails
-	stallDirect        bool           // direct-tcpip channel opens are never answered
+	sftpRoot           string             // "" refuses the sftp subsystem
+	sftpGate           chan struct{}      // nil: ungated; else each SFTP ReadAt/WriteAt takes one value
+	sftpFailWrite      func([]byte) error // nil: off; see FailSFTPWrite
+	sftpHostile        []string           // names listed in /hostile (see sftp.go)
+	sftpStall          bool               // accept the subsystem request but never serve it
+	sftpOpens          int                // sftp subsystem requests so far
+	sftpStats          int                // SFTP stat and fstat requests so far
+	sftpLive           int                // accepted sftp channels (served or stalled) not yet closed
+	conns              int                // SSH connections that finished the handshake
+	sftpRefuseFrom     int                // 0: off; else requests numbered above sftpRefuseFrom-1 are refused
+	sftpStallFrom      int                // 0: off; else requests numbered above sftpStallFrom-1 are stalled
+	sftpDeny           []string           // FileCmd methods refused with permission denied (see DenySFTP)
+	sftpOnOpen         func(p string)     // called with the root-relative path of each file opened for writing
+	mkdirGate          chan struct{}      // nil: ungated; else each Mkdir reply waits for one value (see GateMkdir)
+	refuseFwd          bool               // tcpip-forward always fails
+	stallDirect        bool               // direct-tcpip channel opens are never answered
 }
 
 // Listen starts a server without the testing package. stop closes it.
@@ -172,6 +173,14 @@ func (s *Server) ServeSFTP(root string) {
 
 // GateSFTP makes each SFTP ReadAt/WriteAt wait for one value from gate (nil: no gate).
 func (s *Server) GateSFTP(gate chan struct{}) { s.mu.Lock(); s.sftpGate = gate; s.mu.Unlock() }
+
+// FailSFTPWrite makes each SFTP write of a file opened from now on fail with
+// what fn returns for its bytes; the client gets the error's text.
+func (s *Server) FailSFTPWrite(fn func(b []byte) error) {
+	s.mu.Lock()
+	s.sftpFailWrite = fn
+	s.mu.Unlock()
+}
 
 // DenySFTP makes the listed SFTP commands ("Mkdir", "Rmdir", ...) fail with
 // permission denied, like an sftp-server run with -P.

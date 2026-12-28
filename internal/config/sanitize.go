@@ -96,3 +96,33 @@ func ValidateStdin(s string) error {
 	}
 	return nil
 }
+
+// MaxEnvValue bounds one value request-secrets writes.
+const MaxEnvValue = 8 << 10
+
+// ValidateEnvValue checks a value a human typed for a .env file. Its errors
+// never quote the value.
+func ValidateEnvValue(v string) error {
+	if v == "" {
+		return errors.New("the value is empty")
+	}
+	if len(v) > MaxEnvValue {
+		return fmt.Errorf("the value is too long (max %d bytes)", MaxEnvValue)
+	}
+	if _, _, bad := forbiddenRune(v); bad {
+		return errors.New("the value holds a line break or another control or format character")
+	}
+	if strings.ContainsRune(v, '\'') {
+		return errors.New("the value holds a single quote, which cannot be written")
+	}
+	return nil
+}
+
+// EnvQuoted reports whether a value goes into the file in single quotes. The
+// app has the same rule for the card's note (model.EnvQuoted); their test
+// tables must stay the same.
+func EnvQuoted(v string) bool {
+	return !strings.Contains(v, "'") && strings.ContainsFunc(v, func(r rune) bool {
+		return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./:@%+=,", r)
+	})
+}

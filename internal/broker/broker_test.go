@@ -331,3 +331,108 @@ func TestDecideRefusesSendToTabForTransfer(t *testing.T) {
 	b.Decide(r.ID, Decision{Outcome: Denied})
 	<-done
 }
+
+func secretsRequest() Request {
+	return Request{Server: "s", Secrets: &Secrets{Path: "/srv/.env", Keys: []string{"A", "B"}}}
+}
+
+func TestRequestExpiryOverridesTheBrokers(t *testing.T) {
+	b, _, _ := newTestBroker(50 * time.Millisecond)
+	long := secretsRequest()
+	long.Expiry = time.Minute
+	done := make(chan Decision, 1)
+	go func() { d, _ := b.Submit(context.Background(), long); done <- d }()
+	id := waitForPending(t, b, 1)[0].ID
+	if d, err := b.Submit(context.Background(), Request{Server: "s"}); err != nil || d.Outcome != Expired {
+		t.Fatalf("a request with no expiry of its own: %+v %v", d, err)
+	}
+	if p := b.Pending(); len(p) != 1 || p[0].ID != id {
+		t.Fatalf("the longer request is gone: %+v", p)
+	}
+	if err := b.Decide(id, Decision{Outcome: Denied}); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	// and the other way round
+	short := secretsRequest()
+	short.Expiry = 20 * time.Millisecond
+	b, _, _ = newTestBroker(time.Minute)
+	if d, err := b.Submit(context.Background(), short); err != nil || d.Outcome != Expired {
+		t.Fatalf("%+v %v", d, err)
+	}
+	if raw, _ := json.Marshal(short); strings.Contains(strings.ToLower(string(raw)), "expiry") {
+		t.Fatalf("the UI would see %s", raw)
+	}
+}
+
+func TestValuesReachSubmitAndNotTheEvent(t *testing.T) {
+	b, events, mu := newTestBroker(time.Minute)
+	done := make(chan Decision, 1)
+	go func() { d, _ := b.Submit(context.Background(), secretsRequest()); done <- d }()
+	id := waitForPending(t, b, 1)[0].ID
+	d := Decision{Outcome: Allowed, Values: map[string]string{"A": "marker-1", "B": "marker-2"}}
+	if err := b.Decide(id, d); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-done; got.Outcome != Allowed || got.Values["A"] != "marker-1" || got.Values["B"] != "marker-2" {
+		t.Fatalf("Submit got %+v", got)
+	}
+	for _, e := range waitForEvents(t, mu, events, 2) {
+		if e.Decision.Values != nil {
+			t.Fatalf("event %s carries values", e.Kind)
+		}
+	}
+	if raw, _ := json.Marshal(d); strings.Contains(string(raw), "marker") {
+		t.Fatalf("a decision marshals its values: %s", raw)
+	}
+}
+
+func TestBadSecretsDecisionsLeaveTheRequestPending(t *testing.T) {
+	b, events, mu := newTestBroker(time.Minute)
+	done := make(chan Decision, 1)
+	go func() { d, _ := b.Submit(context.Background(), secretsRequest()); done <- d }()
+	id := waitForPending(t, b, 1)[0].ID
+	for name, d := range map[string]Decision{
+		"none":        {Outcome: Allowed},
+		"missing":     {Outcome: Allowed, Values: map[string]string{"A": "marker"}},
+		"extra":       {Outcome: Allowed, Values: map[string]string{"A": "marker", "B": "marker", "C": "marker"}},
+		"wrong key":   {Outcome: Allowed, Values: map[string]string{"A": "marker", "C": "marker"}},
+		"empty":       {Outcome: Allowed, Values: map[string]string{"A": "marker", "B": ""}},
+		"line break":  {Outcome: Allowed, Values: map[string]string{"A": "marker", "B": "marker\nC=1"}},
+		"send to tab": {Outcome: SentToTab},
+		"unknown":     {Outcome: "bogus"},
+	} {
+		if err := b.Decide(id, d); err == nil || strings.Contains(err.Error(), "marker") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if len(b.Pending()) != 1 {
+			t.Fatalf("%s: the request is gone", name)
+		}
+	}
+	// A denial always works, and its values go nowhere.
+	if err := b.Decide(id, Decision{Outcome: Denied, Values: map[string]string{"A": "marker"}}); err != nil {
+		t.Fatal(err)
+	}
+	if d := <-done; d.Outcome != Denied || d.Values != nil {
+		t.Fatalf("%+v", d)
+	}
+	if n := len(waitForEvents(t, mu, events, 2)); n != 2 {
+		t.Fatalf("%d events", n)
+	}
+}
+
+func TestValuesOnAnotherRequestAreRefused(t *testing.T) {
+	b, _, _ := newTestBroker(time.Minute)
+	done := make(chan Decision, 1)
+	go func() { d, _ := b.Submit(context.Background(), Request{Server: "s", Command: "ls"}); done <- d }()
+	id := waitForPending(t, b, 1)[0].ID
+	for _, v := range []map[string]string{{"A": "x"}, {}} {
+		if err := b.Decide(id, Decision{Outcome: Allowed, Values: v}); !errors.Is(err, ErrValuesNotAsked) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if err := b.Decide(id, Decision{Outcome: Allowed}); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+}
