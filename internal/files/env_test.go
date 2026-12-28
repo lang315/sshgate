@@ -21,6 +21,7 @@ func TestSetEnvAppends(t *testing.T) {
 		"no final newline": {"A=1", "A=1\nPAY_PRIVATE_KEY=sk/2+x=\nPAY_PUBLIC_KEY=pk_1\n"},
 		"CRLF":             {"A=1\r\nB=2\r\n", "A=1\r\nB=2\r\nPAY_PRIVATE_KEY=sk/2+x=\r\nPAY_PUBLIC_KEY=pk_1\r\n"},
 		"CRLF, no final":   {"A=1\r\nB=2", "A=1\r\nB=2\r\nPAY_PRIVATE_KEY=sk/2+x=\r\nPAY_PUBLIC_KEY=pk_1\r\n"},
+		"mixed, last LF":   {"A=1\r\nB=2\nC=3", "A=1\r\nB=2\nC=3\nPAY_PRIVATE_KEY=sk/2+x=\nPAY_PUBLIC_KEY=pk_1\n"},
 		"empty":            {"", "PAY_PRIVATE_KEY=sk/2+x=\nPAY_PUBLIC_KEY=pk_1\n"},
 		"commented key":    {"# PAY_PUBLIC_KEY=\n#PAY_PRIVATE_KEY=old\n", "# PAY_PUBLIC_KEY=\n#PAY_PRIVATE_KEY=old\nPAY_PRIVATE_KEY=sk/2+x=\nPAY_PUBLIC_KEY=pk_1\n"},
 		"longer names":     {"XPAY_PUBLIC_KEY=1\nPAY_PUBLIC_KEY_2=2\n", "XPAY_PUBLIC_KEY=1\nPAY_PUBLIC_KEY_2=2\nPAY_PRIVATE_KEY=sk/2+x=\nPAY_PUBLIC_KEY=pk_1\n"},

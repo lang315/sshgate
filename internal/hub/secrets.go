@@ -49,8 +49,9 @@ func validateSecrets(r SecretsRequest) error {
 	if err := files.CheckAbs(r.Path); err != nil {
 		return err
 	}
-	if _, err := config.SanitizeCommand(r.Path, -1); err != nil {
-		return errors.New("the path contains a forbidden character")
+	// SanitizeCommand trims first, so a trailing newline or space shows only as a difference.
+	if p, err := config.SanitizeCommand(r.Path, -1); err != nil || p != r.Path {
+		return errors.New("the path contains a forbidden character or ends in a space")
 	}
 	if len(r.Keys) == 0 || len(r.Keys) > maxSecretKeys {
 		return fmt.Errorf("give 1 to %d keys", maxSecretKeys)

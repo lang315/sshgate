@@ -109,7 +109,7 @@ func addEnv(old string, values map[string]string) (string, []string, error) {
 		}
 	}
 	eol := "\n"
-	if strings.Contains(old, "\r\n") {
+	if i := strings.LastIndexByte(old, '\n'); i > 0 && old[i-1] == '\r' { // as the last line that has one
 		eol = "\r\n"
 	}
 	var b strings.Builder
