@@ -65,18 +65,25 @@ func TestSetEnvRefusalsLeaveTheFile(t *testing.T) {
 		value string // default "v"
 		want  string
 	}{
-		"key set twice":        {old: "NEW=1\nA=1\nexport NEW = 2\n", want: "NEW is set twice"},
-		"open single quote":    {old: "NEW='abc\nrest'\n", want: "NEW opens a quote"},
-		"open double quote":    {old: "  NEW = \"abc\n", want: "NEW opens a quote"},
-		"escaped closing":      {old: "NEW=\"abc\\\"\n", want: "NEW opens a quote"},
-		"too large replaced":   {old: "NEW=1\nA=" + strings.Repeat("x", 32<<10-10) + "\n", value: strings.Repeat("v", 20), want: "32 KiB"},
-		"NUL byte":             {old: "A=1\x00\n", want: "NUL"},
-		"too large":            {old: strings.Repeat("x", 32<<10+1), want: "32 KiB"},
-		"too large with key":   {old: strings.Repeat("x", 32<<10-3), want: "32 KiB"},
-		"value with a quote":   {old: "A=1\n", value: "a'b", want: "NEW"},
-		"value with a newline": {old: "A=1\n", value: "a\nB=2", want: "NEW"},
-		"value with a control": {old: "A=1\n", value: "a\x1bb", want: "NEW"},
-		"long value":           {old: "A=1\n", value: strings.Repeat("a", 8<<10+1), want: "NEW"},
+		"key set twice":            {old: "NEW=1\nA=1\nexport NEW = 2\n", want: "NEW is set twice"},
+		"open single quote":        {old: "NEW='abc\nrest'\n", want: "NEW opens a quote"},
+		"open double quote":        {old: "  NEW = \"abc\n", want: "NEW opens a quote"},
+		"escaped closing":          {old: "NEW=\"abc\\\"\n", want: "NEW opens a quote"},
+		"key inside a quote":       {old: "NOTE=\"usage:\nNEW=example\n\"\n", want: "NEW is inside a multiline quoted value"},
+		"key inside and outside":   {old: "NEW=1\nNOTE='a\nexport NEW = 2\n'\n", want: "NEW is inside a multiline quoted value"},
+		"key on the closing line":  {old: "NOTE=\"a\r\nNEW=2\"\r\n", want: "NEW is inside a multiline quoted value"},
+		"quote never closes":       {old: "A=1\nNOTE=\"abc\nB=2\n", want: "NOTE opens a quote that never closes"},
+		"never closes, key above":  {old: "NEW=1\nNOTE='abc\n", want: "NOTE opens a quote that never closes"},
+		"escaped quote stays open": {old: "NOTE=\"a\nb\\\"\n", want: "NOTE opens a quote that never closes"},
+		"odd name never closes":    {old: "not a name: hunter2 = \"abc\n", want: "line 1 opens a quote that never closes"},
+		"too large replaced":       {old: "NEW=1\nA=" + strings.Repeat("x", 32<<10-10) + "\n", value: strings.Repeat("v", 20), want: "32 KiB"},
+		"NUL byte":                 {old: "A=1\x00\n", want: "NUL"},
+		"too large":                {old: strings.Repeat("x", 32<<10+1), want: "32 KiB"},
+		"too large with key":       {old: strings.Repeat("x", 32<<10-3), want: "32 KiB"},
+		"value with a quote":       {old: "A=1\n", value: "a'b", want: "NEW"},
+		"value with a newline":     {old: "A=1\n", value: "a\nB=2", want: "NEW"},
+		"value with a control":     {old: "A=1\n", value: "a\x1bb", want: "NEW"},
+		"long value":               {old: "A=1\n", value: strings.Repeat("a", 8<<10+1), want: "NEW"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, _, root := remote(t)
@@ -175,16 +182,19 @@ func TestSetEnvReplaces(t *testing.T) {
 		old, want       string
 		added, replaced []string
 	}{
-		"in place":               {"A=1\nKEY=old\nB=2\n", "A=1\nKEY=new\nB=2\n", nil, []string{"KEY"}},
-		"spaces and export kept": {"  export  KEY=old\n", "  export  KEY=new\n", nil, []string{"KEY"}},
-		"export and a tab":       {"export\tKEY=old\n", "export\tKEY=new\n", nil, []string{"KEY"}},
-		"blanks around =":        {"KEY = old\nA=1\n", "KEY=new\nA=1\n", nil, []string{"KEY"}},
-		"tabs around =":          {"\texport KEY\t=\told # note\n", "\texport KEY=new\n", nil, []string{"KEY"}},
-		"commented line stays":   {"# KEY=old\nKEY=old\n", "# KEY=old\nKEY=new\n", nil, []string{"KEY"}},
-		"BOM and CRLF":           {"\ufeffKEY=old\r\nA=1\r\n", "\ufeffKEY=new\r\nA=1\r\n", nil, []string{"KEY"}},
-		"no final newline":       {"A=1\nKEY=a much longer old value", "A=1\nKEY=new", nil, []string{"KEY"}},
-		"closed quotes":          {"KEY='old value' # c\nB=\"open\n", "KEY=new\nB=\"open\n", nil, []string{"KEY"}},
-		"escaped quote inside":   {"KEY=\"a\\\"b\"\n", "KEY=new\n", nil, []string{"KEY"}},
+		"in place":                      {"A=1\nKEY=old\nB=2\n", "A=1\nKEY=new\nB=2\n", nil, []string{"KEY"}},
+		"spaces and export kept":        {"  export  KEY=old\n", "  export  KEY=new\n", nil, []string{"KEY"}},
+		"export and a tab":              {"export\tKEY=old\n", "export\tKEY=new\n", nil, []string{"KEY"}},
+		"blanks around =":               {"KEY = old\nA=1\n", "KEY=new\nA=1\n", nil, []string{"KEY"}},
+		"tabs around =":                 {"\texport KEY\t=\told # note\n", "\texport KEY=new\n", nil, []string{"KEY"}},
+		"commented line stays":          {"# KEY=old\nKEY=old\n", "# KEY=old\nKEY=new\n", nil, []string{"KEY"}},
+		"BOM and CRLF":                  {"\ufeffKEY=old\r\nA=1\r\n", "\ufeffKEY=new\r\nA=1\r\n", nil, []string{"KEY"}},
+		"no final newline":              {"A=1\nKEY=a much longer old value", "A=1\nKEY=new", nil, []string{"KEY"}},
+		"closed quotes":                 {"KEY='old value' # c\nB=\"open\"\n", "KEY=new\nB=\"open\"\n", nil, []string{"KEY"}},
+		"multiline value kept":          {"PEM=\"-----BEGIN\nab\\\"c=\n-----END\"\nKEY=old\n", "PEM=\"-----BEGIN\nab\\\"c=\n-----END\"\nKEY=new\n", nil, []string{"KEY"}},
+		"added after a multiline value": {"PEM='a\r\nb='\r\n", "PEM='a\r\nb='\r\nKEY=new\r\n", []string{"KEY"}, nil},
+		"quote in a comment":            {"# X=\"\nKEY=old\n", "# X=\"\nKEY=new\n", nil, []string{"KEY"}},
+		"escaped quote inside":          {"KEY=\"a\\\"b\"\n", "KEY=new\n", nil, []string{"KEY"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			write(t, p, tc.old, 0o640)

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -170,21 +171,43 @@ func editEnv(old string, values map[string]string) (string, EnvResult, error) {
 	bom := old[:len(old)-len(body)]
 	lines := strings.Split(body, "\n")
 	seen := map[string]bool{}
+	var quote byte // of a value some line above opened and none has closed
+	var opener string
 	for i, line := range lines {
 		text := strings.TrimSuffix(line, "\r")
 		prefix, k, rest := envLine(text)
+		if quote != 0 {
+			// A reader with multiline values takes this line as part of one,
+			// another reader as a line of its own: a key here is not guessed.
+			if _, ok := values[k]; ok {
+				return "", res, EnvError(k + " is inside a multiline quoted value")
+			}
+			if closesQuote(text, quote) {
+				quote = 0
+			}
+			continue
+		}
 		v, ok := values[k]
 		if !ok {
+			if q := openQuote(rest); q != 0 && !strings.HasPrefix(strings.TrimLeft(text, " \t"), "#") {
+				quote, opener = q, fmt.Sprintf("line %d", i+1)
+				if envName.MatchString(k) { // any other text may itself be a secret
+					opener = k
+				}
+			}
 			continue
 		}
 		if seen[k] {
 			return "", res, EnvError(k + " is set twice in the file")
 		}
 		seen[k] = true
-		if openQuote(rest) {
+		if openQuote(rest) != 0 {
 			return "", res, EnvError(k + " opens a quote that does not close on its line")
 		}
 		lines[i] = prefix + envAssign(k, v) + line[len(text):]
+	}
+	if quote != 0 { // an appended key would land inside it
+		return "", EnvResult{}, EnvError(opener + " opens a quote that never closes")
 	}
 	var b strings.Builder
 	b.WriteString(bom + strings.Join(lines, "\n"))
@@ -227,23 +250,31 @@ func envLine(line string) (prefix, key, rest string) {
 	return line[:len(line)-len(s)], strings.TrimRight(k, " \t"), rest
 }
 
-// openQuote reports whether a value starts a quote that the line does not end:
-// replacing its first line would leave the rest of it behind. A backslash
-// escapes a double quote only, as in a shell.
-func openQuote(v string) bool {
+// envName is a key name fit to show in a refusal.
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
+
+// openQuote returns the quote a value starts and its line does not close, else
+// 0. Replacing its first line would leave the rest of it behind.
+func openQuote(v string) byte {
 	v = strings.TrimLeft(v, " \t")
-	if v == "" || (v[0] != '\'' && v[0] != '"') {
-		return false
+	if v == "" || (v[0] != '\'' && v[0] != '"') || closesQuote(v[1:], v[0]) {
+		return 0
 	}
-	for i := 1; i < len(v); i++ {
+	return v[0]
+}
+
+// closesQuote reports whether s ends a value quoted with q. A backslash
+// escapes a double quote only, as in a shell.
+func closesQuote(s string, q byte) bool {
+	for i := 0; i < len(s); i++ {
 		switch {
-		case v[i] == '\\' && v[0] == '"':
+		case s[i] == '\\' && q == '"':
 			i++
-		case v[i] == v[0]:
-			return false
+		case s[i] == q:
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func envErr(err error) error {
