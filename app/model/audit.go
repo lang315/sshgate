@@ -353,7 +353,7 @@ func AuditRowView(r AuditRecord, now time.Time) RowView {
 			v.Main = l[0]
 			if r["action"] == "secrets" {
 				verb := "write" // nothing was written unless the outcome says so
-				if r["outcome"] == "allowed" {
+				if r.str("outcome") == hubapi.Allowed {
 					verb = "wrote"
 				}
 				v.Main = verb + " " + strings.Join(r.list("keys"), ", ") + " to " + v.Main

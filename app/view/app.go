@@ -55,6 +55,7 @@ type App struct {
 	decidedSince map[string]bool
 	pendingSince map[string]bool
 	seedGen      int
+	secretSeq    int // numbers the secretForms made
 	seedErr      string
 	aiOpen       bool
 	aiFaded      bool // the AI column has built once since it opened

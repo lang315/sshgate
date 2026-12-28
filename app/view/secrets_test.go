@@ -196,3 +196,22 @@ func TestTypedValuesAreDropped(t *testing.T) {
 		})
 	}
 }
+
+// Frames are drawn between the locked note and the status reply that brings
+// the lock screen: the field must not give the old value back on Undo.
+func TestALockLeavesNothingForUndoToRestore(t *testing.T) {
+	a, tt, _, _ := secretsCard(t, "A_KEY")
+	typeInto(t, tt, "A_KEY for box", "marker-value")
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("x") // pasted over: the value is now one Undo step back
+	tt.Frame()
+	note(t, a, tt, "locked", map[string]any{"reason": "idle"})
+	if err := tt.Click("A_KEY for box"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Cmd, ui.KeyZ)
+	tt.Frame()
+	if got := held(a); len(got) != 0 {
+		t.Fatalf("Undo restored %q", got)
+	}
+}

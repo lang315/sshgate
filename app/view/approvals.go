@@ -267,11 +267,10 @@ func (a *App) buildItem(c *ui.Context, it model.PendingItem, now time.Time) {
 			ui.Text(c, model.DisplayText(r.Description)).MaxLines(4)
 		}
 		client := fmt.Sprintf("client %s (unverified)", model.DisplayText(r.Client))
-		if form == nil { // a secrets request's timeout is the write's, not the wait's
-			client = fmt.Sprintf("timeout %ds · %s", r.TimeoutSec, client)
-		}
 		if form != nil {
 			a.secretFields(c, r, form)
+		} else { // a secrets request's timeout is the write's, not the wait's
+			client = fmt.Sprintf("timeout %ds · %s", r.TimeoutSec, client)
 		}
 		ui.Text(c, client).TextColor(t.TextMuted)
 		in := ui.TextInput(c.Key("why-"+id), reason).Placeholder("Reason (optional)").Label("Reason (optional)").Bind(a.reasonHandle(id))
