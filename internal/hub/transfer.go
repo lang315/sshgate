@@ -89,6 +89,10 @@ func validateTransfer(r TransferRequest) error {
 		if len(p) > maxTransferPath {
 			return errors.New("a path is too long")
 		}
+		// SanitizeCommand trims before it checks, and p is used untrimmed.
+		if strings.TrimSpace(p) != p {
+			return errors.New("a path starts or ends with whitespace")
+		}
 		if _, err := config.SanitizeCommand(p, -1); err != nil {
 			return errors.New("a path contains a forbidden character")
 		}
