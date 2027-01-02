@@ -3,6 +3,7 @@ package view
 import (
 	"context"
 
+	"github.com/lang315/sshgate/app/hubapi"
 	"github.com/lang315/sshgate/app/model"
 	"github.com/lang315/sshgate/app/touchid"
 )
@@ -34,17 +35,10 @@ func (a *App) loadTouch() {
 	if a.Touch == nil {
 		return
 	}
-	gen := a.hubGen
-	go func() {
-		st := a.Touch.Status(context.Background())
-		a.Update(func() {
-			if gen != a.hubGen {
-				return
-			}
-			a.touch = &st
-			a.autoTouch("start")
-		})
-	}()
+	ask(a, a.whileHub(), func(*hubapi.Client) (model.TouchStatus, error) { return a.Touch.Status(context.Background()), nil }, func(st model.TouchStatus, _ error) {
+		a.touch = &st
+		a.autoTouch("start")
+	})
 }
 
 // autoTouch asks Touch ID by itself when model.AutoTouch says so.
@@ -62,27 +56,24 @@ func (a *App) touchUnlock() {
 		return
 	}
 	a.touchBusy, a.touchAsked = true, true
-	gen := a.hubGen
-	go func() {
-		res, err := a.Touch.Unlock(context.Background())
-		a.Update(func() {
-			a.touchBusy = false
-			if err != nil {
-				a.unlockErr = err.Error() // also after a hub restart: Interrupted says why
-				a.loadTouch()
-				a.refresh() // a timed-out unlock may have unlocked the hub
-				return
-			}
-			if res.Cancelled {
-				return
-			}
-			if gen == a.hubGen {
-				a.unlockErr, a.lockReason = "", ""
-				a.ranLocked = model.KeepRan(a.ranLocked, res.Reply.RanWhileLocked)
-			}
-			a.refresh()
-		})
-	}()
+	sameHub := a.whileHub()
+	ask(a, nil, func(*hubapi.Client) (touchid.Result, error) { return a.Touch.Unlock(context.Background()) }, func(res touchid.Result, err error) {
+		a.touchBusy = false
+		if err != nil {
+			a.unlockErr = err.Error() // also after a hub restart: Interrupted says why
+			a.loadTouch()
+			a.refresh() // a timed-out unlock may have unlocked the hub
+			return
+		}
+		if res.Cancelled {
+			return
+		}
+		if sameHub() {
+			a.unlockErr, a.lockReason = "", ""
+			a.ranLocked = model.KeepRan(a.ranLocked, res.Reply.RanWhileLocked)
+		}
+		a.refresh()
+	})
 }
 
 // openSettings opens Settings on the limit in force and, with Touch ID,
@@ -100,15 +91,11 @@ func (a *App) openSettings() {
 		open()
 		return
 	}
-	gen := a.hubGen
-	go func() {
-		ts := a.Touch.Status(context.Background())
-		a.Update(func() {
-			if !a.ready(gen) || a.settings != nil {
-				return
-			}
-			a.touch = &ts
-			open()
-		})
-	}()
+	ask(a, a.whileScreen(), func(*hubapi.Client) (model.TouchStatus, error) { return a.Touch.Status(context.Background()), nil }, func(ts model.TouchStatus, _ error) {
+		if a.settings != nil {
+			return
+		}
+		a.touch = &ts
+		open()
+	})
 }

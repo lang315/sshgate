@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/lang315/sshgate/app/hubapi"
 	"github.com/lang315/sshgate/app/model"
 )
 
@@ -142,37 +143,35 @@ func (a *App) buildSettings(c *ui.Context) {
 // ready screen went (a lock closes the dialog), and touches only this one.
 func (a *App) saveSettings(st *settingsState) {
 	st.busy, st.err = true, ""
-	gen := a.hubGen
 	limit, limitChanged := st.chosen, model.LimitChange(st.limit, st.chosen) != "same"
 	touch, pw := model.TouchChange(st.touch.Enabled, st.touchOn), st.password
-	go func() {
-		var err error
+	ask(a, a.whileScreen(), func(h *hubapi.Client) (touched bool, err error) {
 		switch touch {
 		case "on":
 			err = a.Touch.Enable(context.Background(), pw)
 		case "off":
 			err = a.Touch.Disable()
 		}
-		touched := err == nil && touch != "same"
+		touched = err == nil && touch != "same"
 		if err == nil && limitChanged {
-			err = a.hub().SetSoftLockLimit(context.Background(), limit)
+			err = h.SetSoftLockLimit(context.Background(), limit)
 		}
-		a.Update(func() {
-			if !a.ready(gen) || a.settings != st {
-				return
-			}
-			st.busy = false
-			if touched { // stands even if the limit failed: a retry then changes only the limit
-				st.touch.Enabled, st.password = touch == "on", ""
-				a.touch.Enabled = st.touch.Enabled
-			}
-			if err != nil {
-				st.err = err.Error()
-				return
-			}
-			a.settings = nil
-			a.focusActive()
-			a.refresh()
-		})
-	}()
+		return touched, err
+	}, func(touched bool, err error) {
+		if a.settings != st {
+			return
+		}
+		st.busy = false
+		if touched { // stands even if the limit failed: a retry then changes only the limit
+			st.touch.Enabled, st.password = touch == "on", ""
+			a.touch.Enabled = st.touch.Enabled
+		}
+		if err != nil {
+			st.err = err.Error()
+			return
+		}
+		a.settings = nil
+		a.focusActive()
+		a.refresh()
+	})
 }

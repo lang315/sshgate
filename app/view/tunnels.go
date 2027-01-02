@@ -52,20 +52,17 @@ func (a *App) openTunnels(server string) string {
 // applied is dropped (the hub answers each request on its own goroutine).
 func (a *App) reloadTunnels() {
 	a.tunnelSeq++
-	n, gen := a.tunnelSeq, a.hubGen
+	n, sameHub := a.tunnelSeq, a.whileHub()
 	a.tunnelBufs[n] = nil // only the key matters: tunnelState appends to every open buffer
-	go func() {
-		l, err := a.hub().TunnelsList(context.Background())
-		a.Update(func() {
-			buf := a.tunnelBufs[n]
-			delete(a.tunnelBufs, n)
-			if gen != a.hubGen || err != nil || n < a.tunnelApplied {
-				return
-			}
-			a.tunnelApplied = n
-			a.tunnels = model.ReplayTunnelStates(l, buf)
-		})
-	}()
+	ask(a, nil, func(h *hubapi.Client) ([]hubapi.TunnelView, error) { return h.TunnelsList(context.Background()) }, func(l []hubapi.TunnelView, err error) {
+		buf := a.tunnelBufs[n]
+		delete(a.tunnelBufs, n)
+		if !sameHub() || err != nil || n < a.tunnelApplied {
+			return
+		}
+		a.tunnelApplied = n
+		a.tunnels = model.ReplayTunnelStates(l, buf)
+	})
 }
 
 // tunnelState applies a tunnels.state note; it calls nothing. The hub sends
@@ -87,27 +84,24 @@ func (a *App) tunnelsStop(server, id string) {
 func (a *App) tunnelAct(id, tid string, del bool) {
 	v := a.tunnelTabs[id]
 	v.err = ""
-	gen, server := a.hubGen, v.server
-	go func() {
-		var err error
+	server := v.server
+	a.tell(a.whileHub(), func(h *hubapi.Client) error {
 		if del {
-			err = a.hub().TunnelsDelete(context.Background(), server, tid)
-		} else {
-			err = a.hub().TunnelsStart(context.Background(), server, tid)
+			return h.TunnelsDelete(context.Background(), server, tid)
 		}
-		a.Update(func() {
-			if gen != a.hubGen || a.tunnelTabs[id] != v {
-				return
-			}
-			if err != nil {
-				v.err = err.Error()
-				return
-			}
-			if del && a.ready(gen) {
-				a.reloadTunnels()
-			}
-		})
-	}()
+		return h.TunnelsStart(context.Background(), server, tid)
+	}, func(err error) {
+		if a.tunnelTabs[id] != v {
+			return
+		}
+		if err != nil {
+			v.err = err.Error()
+			return
+		}
+		if del && a.isReady() {
+			a.reloadTunnels()
+		}
+	})
 }
 
 // saveTunnel checks the dialog's fields, then sends tunnels.save. On success
@@ -129,24 +123,21 @@ func (a *App) saveTunnel(id string) {
 		return
 	}
 	dl.busy, dl.err = true, ""
-	gen, server := a.hubGen, v.server
-	go func() {
-		_, err := a.hub().TunnelsSave(context.Background(), server, t)
-		a.Update(func() {
-			if gen != a.hubGen || a.tunnelTabs[id] != v || v.dlg != dl {
-				return
-			}
-			dl.busy = false
-			if err != nil {
-				dl.err = err.Error()
-				return
-			}
-			v.dlg = nil
-			if a.ready(gen) {
-				a.reloadTunnels()
-			}
-		})
-	}()
+	server := v.server
+	ask(a, a.whileHub(), func(h *hubapi.Client) (hubapi.Tunnel, error) { return h.TunnelsSave(context.Background(), server, t) }, func(_ hubapi.Tunnel, err error) {
+		if a.tunnelTabs[id] != v || v.dlg != dl {
+			return
+		}
+		dl.busy = false
+		if err != nil {
+			dl.err = err.Error()
+			return
+		}
+		v.dlg = nil
+		if a.isReady() {
+			a.reloadTunnels()
+		}
+	})
 }
 
 // endTunnelTabs is a hub stop for the Tunnels tabs: the tunnels died with

@@ -43,21 +43,17 @@ func (a *App) openConfirm(s *hubapi.Server) {
 	if cf.refused != "" {
 		return
 	}
-	gen := a.hubGen
 	name := ed.name
-	go func() {
-		r, err := a.hub().AutoAllowCheck(context.Background(), name)
-		a.Update(func() {
-			if !a.ready(gen) || ed.confirm != cf {
-				return
-			}
-			if err != nil {
-				cf.checkFail = true
-			} else {
-				cf.check = &r
-			}
-		})
-	}()
+	ask(a, a.whileScreen(), func(h *hubapi.Client) (hubapi.AutoCheck, error) { return h.AutoAllowCheck(context.Background(), name) }, func(r hubapi.AutoCheck, err error) {
+		if ed.confirm != cf {
+			return
+		}
+		if err != nil {
+			cf.checkFail = true
+		} else {
+			cf.check = &r
+		}
+	})
 }
 
 // buildConfirm is the dialog: Cancel has the focus, so Enter and Esc

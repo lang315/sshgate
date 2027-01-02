@@ -35,7 +35,7 @@ type inboundState struct {
 	authKeys        string
 	fileErr         string
 	loaded, loading bool
-	gen             int // bumped by every read and reset: replies to older ones are dropped
+	read            latest // the list's
 	err             string
 	writeErr        string // the last failed write
 	busy            bool   // a write is in flight
@@ -45,26 +45,21 @@ type inboundState struct {
 // ipDraft is a device card's IP address field and its client-side error.
 type ipDraft struct{ text, err string }
 
-func (a *App) inboundReset() { a.inbound = inboundState{gen: a.inbound.gen + 1} }
+func (a *App) inboundReset() {
+	a.inbound = inboundState{read: a.inbound.read}
+	a.inbound.read.drop()
+}
 
 func (a *App) inboundLoad() {
-	a.inbound.gen++
 	a.inbound.loading, a.inbound.err = true, ""
-	gen, hubGen := a.inbound.gen, a.hubGen
-	go func() {
-		l, err := a.hub().InboundList(context.Background())
-		a.Update(func() {
-			if gen != a.inbound.gen || !a.ready(hubGen) {
-				return
-			}
-			a.inbound.loading, a.inbound.loaded = false, true
-			if err != nil {
-				a.inbound.err = err.Error()
-				return
-			}
-			a.inbound.list, a.inbound.authKeys, a.inbound.fileErr = l.Devices, l.AuthorizedKeys, l.FileError
-		})
-	}()
+	ask(a, a.inbound.read.next(a.whileScreen()), func(h *hubapi.Client) (hubapi.InboundList, error) { return h.InboundList(context.Background()) }, func(l hubapi.InboundList, err error) {
+		a.inbound.loading, a.inbound.loaded = false, true
+		if err != nil {
+			a.inbound.err = err.Error()
+			return
+		}
+		a.inbound.list, a.inbound.authKeys, a.inbound.fileErr = l.Devices, l.AuthorizedKeys, l.FileError
+	})
 }
 
 // inboundWrite runs one write. A success, or the partial-failure error (the
@@ -72,28 +67,21 @@ func (a *App) inboundLoad() {
 // it. done runs on success only.
 func (a *App) inboundWrite(call func(h *hubapi.Client) error, done func()) {
 	a.inbound.busy, a.inbound.writeErr = true, ""
-	gen := a.hubGen
-	go func() {
-		err := call(a.hub())
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
+	a.tell(a.whileScreen(), func(h *hubapi.Client) error { return call(a.hub()) }, func(err error) {
+		a.inbound.busy = false
+		if err == nil {
+			if done != nil {
+				done()
 			}
-			a.inbound.busy = false
-			if err == nil {
-				if done != nil {
-					done()
-				}
-				a.inboundLoad()
-				return
-			}
-			a.inbound.writeErr = err.Error()
-			if strings.HasPrefix(err.Error(), partialPrefix) {
-				a.inbound.writeErr = fileErrText(err.Error())
-				a.inboundLoad()
-			}
-		})
-	}()
+			a.inboundLoad()
+			return
+		}
+		a.inbound.writeErr = err.Error()
+		if strings.HasPrefix(err.Error(), partialPrefix) {
+			a.inbound.writeErr = fileErrText(err.Error())
+			a.inboundLoad()
+		}
+	})
 }
 
 func (a *App) ipField(name string) *ipDraft {
@@ -325,27 +313,26 @@ func (a *App) addDevice(nd *newDeviceState) {
 		return
 	}
 	nd.busy, nd.err = true, ""
-	gen := a.hubGen
-	go func() {
-		err := a.hub().InboundAdd(context.Background(), name, key, ip)
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
-			}
-			nd.busy = false
-			if err == nil || strings.HasPrefix(err.Error(), partialPrefix) {
-				a.inboundLoad()
-			}
-			if err != nil {
-				nd.err = err.Error()
-				if strings.HasPrefix(err.Error(), partialPrefix) { // the device is on the list: close, show the error there
-					a.inbound.writeErr, a.newDev = fileErrText(err.Error()), nil
-				}
-				return
-			}
+	closeIt := func() {
+		if a.newDev == nd { // not one opened since
 			a.newDev = nil
-		})
-	}()
+		}
+	}
+	a.tell(a.whileScreen(), func(h *hubapi.Client) error { return h.InboundAdd(context.Background(), name, key, ip) }, func(err error) {
+		nd.busy = false
+		if err == nil || strings.HasPrefix(err.Error(), partialPrefix) {
+			a.inboundLoad()
+		}
+		if err != nil {
+			nd.err = err.Error()
+			if strings.HasPrefix(err.Error(), partialPrefix) { // the device is on the list: close, show the error there
+				a.inbound.writeErr = fileErrText(err.Error())
+				closeIt()
+			}
+			return
+		}
+		closeIt()
+	})
 }
 
 func (a *App) buildDeviceDelete(c *ui.Context) {
