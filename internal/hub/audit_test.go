@@ -211,13 +211,10 @@ func TestAuditAppendedNeverBlocksUnderHubLock(t *testing.T) {
 	in := config.ServerInput{Name: "vis", Host: "h", Port: 22, User: "u", Auth: "agent", AIVisible: true}
 	done := make(chan error, 1)
 	go func() {
-		for i := 0; i < 300; i++ { // more than the queue holds; each writes a record
-			if err := h.SaveServer("vis", in); err != nil {
-				done <- err
-				return
-			}
+		for i := 0; i < 300; i++ { // more than the queue holds; not 300 saves, a vault write is slow on Windows
+			h.auditConfig(broker.ConfigRecord{Action: "save", Server: "vis"})
 		}
-		done <- nil
+		done <- h.SaveServer("vis", in)
 	}()
 	select {
 	case err := <-done:
