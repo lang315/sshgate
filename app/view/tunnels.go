@@ -215,7 +215,8 @@ func (a *App) buildTunnels(c *ui.Context, t model.Tab) {
 }
 
 // buildTunnelRow is one tunnel; its buttons are named after its label (or
-// its forward), so each row's Start is its own.
+// its forward), so each row's Start is its own. A Stack tunnel, which an AI
+// asked for, shows its folder and has only Stop.
 func (a *App) buildTunnelRow(c *ui.Context, tab string, v *tunnelsTab, x hubapi.TunnelView) (act func()) {
 	th := c.Theme()
 	id, tunnel, server := x.ID, x.Tunnel, v.server
@@ -224,6 +225,9 @@ func (a *App) buildTunnelRow(c *ui.Context, tab string, v *tunnelsTab, x hubapi.
 	name := label
 	if name == "" {
 		name = summary
+	}
+	if x.Stack != "" {
+		label = "AI · " + model.DisplayText(x.Stack)
 	}
 	live := model.TunnelLive(x.Status)
 	status := model.DisplayText(x.Status)
@@ -242,7 +246,7 @@ func (a *App) buildTunnelRow(c *ui.Context, tab string, v *tunnelsTab, x hubapi.
 		tip = "Stop it first"
 	}
 	ui.Row(c.Key("tunnel-"+id)).Gap(8).Padding(8, 12).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(tok(c).Divider).Children(func() {
-		ui.Text(c, label).Width(120)
+		ui.Text(c, label).Width(120).Tooltip(model.DisplayText(x.Stack))
 		ui.Text(c, summary).Font("monospace").Grow(1).Basis(0).MinWidth(0)
 		ui.Row(c).Width(160).Children(func() {
 			st := ui.Text(c, status).TextColor(th.TextMuted)
@@ -257,12 +261,15 @@ func (a *App) buildTunnelRow(c *ui.Context, tab string, v *tunnelsTab, x hubapi.
 		})
 		ui.Text(c, conns).Width(90)
 		ui.Row(c).Gap(6).Width(tunnelActionsW).Children(func() {
-			if live {
+			if live || x.Stack != "" { // a Stack tunnel that failed: Stop clears its row
 				if ui.Button(c, "Stop").Label("Stop " + name).Clicked() {
 					act = func() { a.tunnelsStop(server, id) }
 				}
 			} else if ui.Button(c, "Start").Label("Start " + name).Clicked() {
 				act = func() { a.tunnelAct(tab, id, false) }
+			}
+			if x.Stack != "" { // not saved
+				return
 			}
 			if ui.Button(c, "Edit").Label("Edit " + name).Tooltip(tip).Disabled(live).Clicked() {
 				act = func() { v.dlg = &tunnelDialog{edit: &tunnel, form: model.FormFor(&tunnel)} }

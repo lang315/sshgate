@@ -227,6 +227,18 @@ func (a *App) buildItem(c *ui.Context, it model.PendingItem, now time.Time) {
 			}
 			ui.Text(c, "replaces a key that is already there").TextColor(t.Warning)
 			form = a.secretForm(id, len(s.Keys))
+		} else if ports := r.Ports; ports != nil {
+			ui.Text(c, "PORTS").Bold()
+			codeBlock(c, func() { segments(c, model.HighlightNonASCII(ports.Dir, "")) })
+			if w := model.NonASCIISummary(ports.Dir, ""); w != "" {
+				ui.Text(c, w).TextColor(t.Warning)
+			}
+			codeBlock(c, func() {
+				for _, f := range ports.Ports {
+					ui.Text(c, fmt.Sprintf("127.0.0.1:%d → %d on the server", f.Local, f.Remote)).Font("monospace")
+				}
+			})
+			ui.Text(c, "While open, any program on this computer, AI agents included, can use these ports without asking.").TextColor(t.Warning)
 		} else if tr := r.Transfer; tr != nil {
 			src, dst, from := tr.Local, tr.Remote, "from "+tr.Root
 			if tr.Op == "download" {
@@ -270,7 +282,7 @@ func (a *App) buildItem(c *ui.Context, it model.PendingItem, now time.Time) {
 		client := fmt.Sprintf("client %s (unverified)", model.DisplayText(r.Client))
 		if form != nil {
 			a.secretFields(c, r, form)
-		} else { // a secrets request's timeout is the write's, not the wait's
+		} else if r.Ports == nil { // open ports have none; a secrets request's is the write's, not the wait's
 			client = fmt.Sprintf("timeout %ds · %s", r.TimeoutSec, client)
 		}
 		ui.Text(c, client).TextColor(t.TextMuted)
@@ -301,13 +313,15 @@ func (a *App) buildItem(c *ui.Context, it model.PendingItem, now time.Time) {
 				}
 				return
 			}
-			sendOK := r.Stdin == "" && r.Transfer == nil && model.ClickAllowed(it, now, a.col.lc.At, busy)
+			sendOK := r.Stdin == "" && r.Transfer == nil && r.Ports == nil && model.ClickAllowed(it, now, a.col.lc.At, busy)
 			send := func() {
 				if MouseButton(c, "Send to tab", sendOK) && model.ClickAllowed(it, a.Now(), a.col.lc.At, a.itemBusy[id]) {
 					a.sendToTab(r)
 				}
 			}
-			if r.Stdin != "" || r.Transfer != nil {
+			if r.Ports != nil {
+				// No command to send.
+			} else if r.Stdin != "" || r.Transfer != nil {
 				ui.Row(c).Tooltip("Not available: the request has stdin or is a file transfer").Children(send)
 			} else {
 				send()

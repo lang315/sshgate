@@ -400,6 +400,20 @@ func AuditRowView(r AuditRecord, now time.Time) RowView {
 		return v
 	case "tunnel":
 		v.Badges = []Badge{{r.str("phase"), "plain"}}
+		if r["phase"] == "request" { // an AI asked to open a Stack's ports
+			o := r.str("outcome")
+			b, ok := execBadge[o]
+			if !ok {
+				b = Badge{o, "plain"}
+			}
+			v.Badges = append(v.Badges, b)
+			v.Main = "open " + strings.Join(r.list("ports"), ", ") + " for " + r.str("dir")
+			if w, ok := r.num("waitMs"); ok && w > 0 {
+				v.Side = append(v.Side, "wait "+formatWait(w))
+			}
+			v.Alert = o == "denied" || o == "error"
+			return v
+		}
 		if truthy(r["to"]) {
 			v.Main = r.str("listen") + " → " + r.str("to")
 		} else {

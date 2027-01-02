@@ -175,6 +175,38 @@ func serveMCPConn(ctx context.Context, conn net.Conn, h *Hub) {
 		reload()
 		return h.RequestSecrets(reqCtx, SecretsRequest{Client: p.Client, Server: p.Server, Path: p.Path, Keys: p.Keys, Description: p.Description})
 	})
+	s.HandleRequest("openPorts", func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p struct {
+			RequestID   string   `json:"requestId"`
+			Client      string   `json:"client"`
+			Server      string   `json:"server"`
+			Dir         string   `json:"dir"`
+			Ports       []string `json:"ports"`
+			Description string   `json:"description"`
+		}
+		if err := strictParams(raw, &p, "requestId", "client", "server", "dir", "ports", "description"); err != nil {
+			return nil, err
+		}
+		reqCtx, release, err := track(ctx, p.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		reload()
+		return map[string]any{}, h.OpenPorts(reqCtx, OpenPortsRequest{Client: p.Client, Server: p.Server, Dir: p.Dir, Ports: p.Ports, Description: p.Description})
+	})
+	// closePorts only takes access away, so it needs no approval and works
+	// while locked, as the app's Stop does.
+	s.HandleRequest("closePorts", func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p struct {
+			Server string `json:"server"`
+			Dir    string `json:"dir"`
+		}
+		if err := strictParams(raw, &p, "server", "dir"); err != nil {
+			return nil, err
+		}
+		return map[string]int{"closed": h.ClosePorts(p.Server, p.Dir)}, nil
+	})
 	// cancel may arrive as a notification, which runs on the read loop: it
 	// only takes a mutex and calls a CancelFunc, so it never blocks.
 	s.Handle("cancel", func(_ context.Context, raw json.RawMessage) (any, error) {

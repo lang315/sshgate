@@ -84,6 +84,10 @@ func RunCLIApprover(ctx context.Context, h *Hub, in io.Reader, out io.Writer) er
 					fmt.Fprintln(out, broker.ErrSendToTabTransfer)
 					break
 				}
+				if r.Ports != nil {
+					fmt.Fprintln(out, broker.ErrSendToTabPorts)
+					break
+				}
 				fmt.Fprintf(out, "paste into your terminal (not run here):\n  %s\n", r.Command)
 				h.broker.Decide(r.ID, broker.Decision{Outcome: broker.SentToTab})
 			}
@@ -254,6 +258,11 @@ func printRequest(out io.Writer, r broker.Request) {
 		}
 	} else if s := r.Secrets; s != nil {
 		fmt.Fprintf(out, "secrets to type, not shown to the AI:\nfile   : %s\nkeys   : %s\n", s.Path, strings.Join(s.Keys, ", "))
+	} else if p := r.Ports; p != nil {
+		fmt.Fprintf(out, "open ports on this machine, for any program here to use without asking:\nstack  : %s\n", p.Dir)
+		for _, f := range p.Ports {
+			fmt.Fprintf(out, "  127.0.0.1:%d -> %d on the server\n", f.Local, f.Remote)
+		}
 	} else {
 		fmt.Fprintf(out, "command: %s\n", r.Command)
 	}
@@ -263,7 +272,9 @@ func printRequest(out io.Writer, r broker.Request) {
 			fmt.Fprintf(out, "| %s\n", strings.ReplaceAll(line, "\r", "␍"))
 		}
 	}
-	fmt.Fprintf(out, "timeout: %ds\n", r.TimeoutSec)
+	if r.Ports == nil {
+		fmt.Fprintf(out, "timeout: %ds\n", r.TimeoutSec)
+	}
 	if r.Description != "" {
 		fmt.Fprintf(out, "AI says (unverified): %s\n", r.Description)
 	}

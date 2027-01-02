@@ -94,13 +94,20 @@ func TunnelLive(status string) bool { return status == "starting" || tunnelUp(st
 func tunnelUp(status string) bool { return status == "running" || status == "reconnecting" }
 
 // ApplyTunnelState sets the matching row's status, error and conns (an
-// error from before goes); a state for a tunnel not listed changes nothing.
+// error from before goes). A Stack tunnel's row comes with its first state and
+// goes when it stops; a state for any other tunnel not listed changes nothing.
 func ApplyTunnelState(list []hubapi.TunnelView, s hubapi.TunnelState) []hubapi.TunnelView {
 	i := slices.IndexFunc(list, func(t hubapi.TunnelView) bool { return t.Server == s.Server && t.ID == s.ID })
 	if i < 0 {
-		return list
+		if s.Stack == "" || s.Tunnel == nil {
+			return list
+		}
+		return append(slices.Clone(list), hubapi.TunnelView{Server: s.Server, Tunnel: *s.Tunnel, Status: s.Status, Error: s.Error, Conns: s.Conns, Stack: s.Stack})
 	}
 	next := slices.Clone(list)
+	if next[i].Stack != "" && s.Status == "stopped" {
+		return slices.Delete(next, i, i+1)
+	}
 	next[i].Status, next[i].Error, next[i].Conns = s.Status, s.Error, s.Conns
 	return next
 }

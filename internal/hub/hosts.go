@@ -261,6 +261,8 @@ func (h *Hub) SaveServerWithAutoAllow(original string, in config.ServerInput, mo
 		h.endServerTunnels(name, "server changed")
 		h.files.endServer(name, "server changed")
 		h.reg.Close(name)
+	} else if before.AIVisible && !after.AIVisible {
+		h.endStackTunnels(name, "server hidden from AI")
 	}
 	h.denyPending(name)
 	h.auditConfig(broker.ConfigRecord{Action: "save", Server: after.Name, Changed: changes(before, after, in)})

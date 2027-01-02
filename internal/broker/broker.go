@@ -41,6 +41,13 @@ type Secrets struct {
 	Keys []string `json:"keys"`
 }
 
+// Ports is an AI's request to open a Stack's ports on this machine: Dir is
+// the Stack's folder on the server.
+type Ports struct {
+	Dir   string               `json:"dir"`
+	Ports []config.PortForward `json:"ports"`
+}
+
 type Request struct {
 	ID          string    `json:"id"`
 	Client      string    `json:"client"`
@@ -52,6 +59,7 @@ type Request struct {
 	Sudo        bool      `json:"sudo"`
 	Transfer    *Transfer `json:"transfer,omitempty"`
 	Secrets     *Secrets  `json:"secrets,omitempty"`
+	Ports       *Ports    `json:"ports,omitempty"`
 	TimeoutSec  int       `json:"timeoutSec"`
 	ReceivedAt  time.Time `json:"receivedAt"`
 	// Expiry, when set, replaces the broker's for this request.
@@ -85,6 +93,7 @@ var (
 	ErrSendToTabStdin    = errors.New("send to tab is not available for a command with stdin")
 	ErrSendToTabTransfer = errors.New("send to tab is not available for a file transfer")
 	ErrSendToTabSecrets  = errors.New("send to tab is not available for a secrets request")
+	ErrSendToTabPorts    = errors.New("send to tab is not available for a request to open ports")
 	ErrSecretValues      = errors.New("give a value for each requested key and no other")
 	ErrValuesNotAsked    = errors.New("only a secrets request takes values")
 )
@@ -205,6 +214,8 @@ func checkDecision(r Request, d Decision) error {
 			return ErrSendToTabStdin
 		case d.Outcome == SentToTab && r.Transfer != nil:
 			return ErrSendToTabTransfer
+		case d.Outcome == SentToTab && r.Ports != nil:
+			return ErrSendToTabPorts
 		}
 		return nil
 	}

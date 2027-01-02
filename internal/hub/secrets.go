@@ -43,15 +43,8 @@ func validateSecrets(r SecretsRequest) error {
 	if err := config.ValidateDescription(r.Description); err != nil {
 		return err
 	}
-	if len(r.Path) > maxTransferPath {
-		return errors.New("the path is too long")
-	}
-	if err := files.CheckAbs(r.Path); err != nil {
+	if err := validateAIPath(r.Path); err != nil {
 		return err
-	}
-	// SanitizeCommand trims first, so a trailing newline or space shows only as a difference.
-	if p, err := config.SanitizeCommand(r.Path, -1); err != nil || p != r.Path {
-		return errors.New("the path contains a forbidden character or ends in a space")
 	}
 	if len(r.Keys) == 0 || len(r.Keys) > maxSecretKeys {
 		return fmt.Errorf("give 1 to %d keys", maxSecretKeys)
@@ -63,6 +56,21 @@ func validateSecrets(r SecretsRequest) error {
 		if slices.Contains(r.Keys[:i], k) {
 			return errors.New("a key is named twice")
 		}
+	}
+	return nil
+}
+
+// validateAIPath checks a server path an approver will read.
+func validateAIPath(path string) error {
+	if len(path) > maxTransferPath {
+		return errors.New("the path is too long")
+	}
+	if err := files.CheckAbs(path); err != nil {
+		return err
+	}
+	// SanitizeCommand trims first, so a trailing newline or space shows only as a difference.
+	if p, err := config.SanitizeCommand(path, -1); err != nil || p != path {
+		return errors.New("the path contains a forbidden character or ends in a space")
 	}
 	return nil
 }

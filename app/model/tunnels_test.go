@@ -120,6 +120,29 @@ func TestTunnelStates(t *testing.T) {
 	}
 }
 
+// An AI's ports are in no list the app read: their states carry the row.
+func TestStackTunnelRows(t *testing.T) {
+	saved := []hubapi.TunnelView{dynView("s", "a", 1, "stopped", 0)}
+	def := hubapi.Tunnel{ID: "x", Kind: "local", ListenPort: 8080, TargetHost: "127.0.0.1", TargetPort: 80}
+	st := func(status string) hubapi.TunnelState {
+		s := hubapi.TunnelState{Server: "s", ID: "x", Status: status}
+		if status != "stopped" { // the hub has dropped it by then
+			s.Stack, s.Tunnel = "/srv/app", &def
+		}
+		return s
+	}
+	list := ApplyTunnelState(ApplyTunnelState(saved, st("starting")), st("running"))
+	if len(list) != 2 || list[1].Status != "running" || list[1].Stack != "/srv/app" || TunnelSummary(list[1].Tunnel) != "L 127.0.0.1:8080 → 127.0.0.1:80" {
+		t.Fatalf("%+v", list)
+	}
+	if got := ApplyTunnelState(list, st("stopped")); !reflect.DeepEqual(got, saved) {
+		t.Fatalf("%+v", got)
+	}
+	if got := ApplyTunnelState(saved, st("stopped")); !reflect.DeepEqual(got, saved) {
+		t.Fatalf("%+v", got)
+	}
+}
+
 // App.tsx:314: what the Auto-allow dialog lists, the server's running
 // remote tunnels only.
 func TestRemoteTunnels(t *testing.T) {

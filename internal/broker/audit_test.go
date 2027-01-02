@@ -328,6 +328,20 @@ func TestAuditReadFilters(t *testing.T) {
 	}
 }
 
+// The outcome filters find what an AI asked for besides commands; a saved
+// tunnel's records have no outcome.
+func TestAuditReadOutcomeOfPortRequests(t *testing.T) {
+	a, _ := openTestAudit(t)
+	for _, r := range []TunnelRecord{{Phase: "start", Server: "box"}, {Phase: "request", Server: "box", Outcome: "denied"}} {
+		if err := a.WriteTunnel(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if res, err := a.Read(ReadQuery{Outcomes: []string{"denied"}}); err != nil || !slices.Equal(seqsOf(res), []int{2}) {
+		t.Fatalf("%v %v", seqsOf(res), err)
+	}
+}
+
 func TestAuditReadPaging(t *testing.T) {
 	a := readFixture(t)
 	res, err := a.Read(ReadQuery{Limit: 4})
