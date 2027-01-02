@@ -8,13 +8,6 @@ import (
 	"github.com/lang315/sshgate/app/model"
 )
 
-// hkState restarts the Trust delay when a prompt shows (again): a new
-// prompt, or the same one after the lock screen hid it.
-type hkState struct {
-	lc      *model.ListChanges
-	mounted bool
-}
-
 // keyAddr is the user@host:port a host-key result names.
 func keyAddr(k hubapi.HostKey) string { return fmt.Sprintf("%s@%s:%d", k.User, k.Host, k.Port) }
 
@@ -22,26 +15,16 @@ func keyAddr(k hubapi.HostKey) string { return fmt.Sprintf("%s@%s:%d", k.User, k
 // key (Electron's HostKeyDialog.tsx). Only the ready screen calls it.
 func (a *App) buildHostKeyDialogs(c *ui.Context) {
 	if a.mismatch != nil {
-		a.hk.mounted = false // a prompt it hides shows again with a fresh Trust delay
 		a.buildMismatch(c, *a.mismatch)
 		return
 	}
 	p, ok := a.prompts.Current()
 	if !ok {
-		a.hk.mounted = false
 		return
 	}
 	t := c.Theme()
-	now := a.Now()
 	key := model.PromptKey(p, ok)
-	if !a.hk.mounted || a.hk.lc == nil {
-		a.hk.lc, a.hk.mounted = model.NewListChanges(key, now), true
-	}
-	a.hk.lc.SetKey(key, now)
-	trust := model.TrustEnabled(a.hk.lc.At, now)
-	if !trust {
-		c.After(a.hk.lc.At.Add(model.AllowDelay).Sub(now))
-	}
+	trust := a.guard(c, &a.hk, key)
 	k := p.Key
 	answer := 0 // 1 trust, 2 cancel
 	open := true
@@ -65,7 +48,7 @@ func (a *App) buildHostKeyDialogs(c *ui.Context) {
 			}
 			ui.Text(c, "Trust only if this matches the key you expect. Once trusted it is pinned, and a different key later is refused.").TextColor(t.TextMuted)
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if decisionButton(c, "Trust and connect", "Trust and connect", trust, toneAccent) && model.TrustEnabled(a.hk.lc.At, a.Now()) {
+				if decisionButton(c, "Trust and connect", "Trust and connect", trust, toneAccent) {
 					answer = 1
 				}
 				if ui.PrimaryButton(c, "Cancel").AutoFocus().Clicked() {

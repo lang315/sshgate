@@ -13,8 +13,7 @@ import (
 // settingsState is the open Settings dialog (Electron's SettingsDialog.tsx):
 // the soft-lock limit in force when it opened, the choice, Touch ID as it
 // stood when it opened (touch) and the switch (touchOn, with the master
-// password asked when it is being turned on), and Save's state. lc restarts
-// Save's delay when the notice moves it.
+// password asked when it is being turned on), and Save's state.
 type settingsState struct {
 	limit, chosen string
 	touch         model.TouchStatus
@@ -24,7 +23,7 @@ type settingsState struct {
 	pwShown       bool
 	busy          bool
 	err           string
-	lc            *model.ListChanges
+	wait          delay
 }
 
 // buildSettings is the dialog: Cancel has the focus, so Enter and Esc
@@ -43,7 +42,7 @@ func (a *App) buildSettings(c *ui.Context) {
 	change := model.LimitChange(st.limit, st.chosen)
 	touch := model.TouchChange(st.touch.Enabled, st.touchOn)
 	key := model.SettingsChangeKey(st.chosen, hosts, st.err, touch == "on")
-	guard(c, &st.lc, key, now)
+	waited := a.guard(c, &st.wait, key)
 	answer := 0 // 1 save, 2 cancel
 	labels, cur := make([]string, len(model.Limits)), ""
 	for i, l := range model.Limits {
@@ -116,7 +115,7 @@ func (a *App) buildSettings(c *ui.Context) {
 				ui.Text(c, model.DisplayText(st.err)).TextColor(t.Danger)
 			}
 			ui.Row(c.Key("settings-actions")).Gap(8).Justify(ui.End).Children(func() { // keyed: a row that shifts is a new Cancel, and its AutoFocus would take the focus from the password field
-				if MouseButton(c, "Save", model.SaveAllowed(change, touch, st.password, st.busy, st.lc.At, now)) && model.SaveAllowed(change, touch, st.password, st.busy, st.lc.At, a.Now()) {
+				if MouseButton(c, "Save", waited && model.SaveAllowed(change, touch, st.password, st.busy)) {
 					answer = 1
 				}
 				if ui.PrimaryButton(c, "Cancel").AutoFocus().Disabled(st.busy).Clicked() {

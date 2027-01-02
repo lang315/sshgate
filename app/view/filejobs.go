@@ -359,11 +359,10 @@ func (a *App) buildFileConfirm(c *ui.Context, v *filesTab) {
 		}
 	}
 	if j == nil || v.name != nil {
-		v.confirm = nil // only the active tab builds, so a tab switch keeps the old delay; a dialog dropped here starts a fresh one
 		return
 	}
 	th := c.Theme()
-	ok := guard(c, &v.confirm, j.id, a.Now())
+	ok := a.guard(c, &v.confirm, j.id)
 	p := *j.planned
 	choice := ""
 	open := true
@@ -445,9 +444,7 @@ func (a *App) buildFileConfirm(c *ui.Context, v *filesTab) {
 		a.cancelConfirm(j, "Cancelled")
 		v.ls.Handle.Focus()
 	default:
-		if model.TrustEnabled(v.confirm.At, a.Now()) {
-			a.runJob(j, choice)
-			v.ls.Handle.Focus()
-		}
+		a.runJob(j, choice)
+		v.ls.Handle.Focus()
 	}
 }

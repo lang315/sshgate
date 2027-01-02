@@ -104,25 +104,6 @@ func TestFeed(t *testing.T) {
 // Ports of the rest of desktop/test/autoallow.test.ts and the key rows of
 // AutoAllowDialog.test.ts.
 
-func TestEnableAllowed(t *testing.T) {
-	now := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
-	ms := func(n int) time.Time { return now.Add(time.Duration(n) * time.Millisecond) }
-	for _, tc := range []struct {
-		refused     string
-		changed, at time.Time
-		want        bool
-	}{
-		{"", now, ms(600), true},
-		{"", now, ms(499), false},
-		{"", ms(200), ms(600), false},
-		{"root login", now, ms(600), false},
-	} {
-		if got := EnableAllowed(tc.refused, tc.changed, tc.at); got != tc.want {
-			t.Errorf("%+v: got %v", tc, got)
-		}
-	}
-}
-
 func TestTimedNote(t *testing.T) {
 	now := time.Date(2026, 9, 28, 10, 0, 0, 0, time.UTC)
 	srv := func(a *hubapi.AutoAllow) *hubapi.Server { return &hubapi.Server{AutoAllow: a} }
@@ -265,7 +246,7 @@ func TestDialogChangeKey(t *testing.T) {
 		at   int64
 		want bool
 	}{{1000, false}, {1499, false}, {1500, true}} {
-		if got := EnableAllowed("", lc.At, time.UnixMilli(tc.at)); got != tc.want {
+		if got := TrustEnabled(lc.At, time.UnixMilli(tc.at)); got != tc.want {
 			t.Errorf("at %d: %v", tc.at, got)
 		}
 	}

@@ -6,28 +6,22 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/lang315/sshgate/app/model"
 )
 
-// guardedView shows one guarded mouse-only button, as the approval column will.
+// guardedView shows one guarded mouse-only button, unless hidden.
 type guardedView struct {
-	lc      *model.ListChanges
+	a       App
+	wait    delay
 	now     time.Time
 	key     string
+	hidden  bool
 	clicked int
 }
 
 func (v *guardedView) build(c *ui.Context) {
-	if v.lc == nil {
-		v.lc = model.NewListChanges(v.key, v.now)
-	}
-	v.lc.SetKey(v.key, v.now)
-	wait := model.DelayRemaining(v.lc.At, v.lc.At, v.now)
-	ready := wait == 0
-	if !ready {
-		c.After(wait)
-	}
-	if MouseButton(c, "Allow", ready) {
+	v.a.Now = func() time.Time { return v.now }
+	v.a.builds++
+	if !v.hidden && MouseButton(c, "Allow", v.a.guard(c, &v.wait, v.key)) {
 		v.clicked++
 	}
 	ui.TextInput(c, new(string)).Label("Reason").AutoFocus()
@@ -67,6 +61,23 @@ func TestMouseButtonWaitsAndNeverTakesKeys(t *testing.T) {
 	_ = tt.Click("Allow")
 	if v.clicked != 1 {
 		t.Fatal("clicked right after the list changed")
+	}
+	// So does showing it again after a build without it.
+	v.now = v.now.Add(500 * time.Millisecond)
+	tt.Frame()
+	v.hidden = true
+	tt.Frame()
+	v.hidden = false
+	tt.Frame()
+	_ = tt.Click("Allow")
+	if v.clicked != 1 {
+		t.Fatal("clicked right after it came back")
+	}
+	v.now = v.now.Add(500 * time.Millisecond)
+	tt.Frame()
+	_ = tt.Click("Allow")
+	if v.clicked != 2 {
+		t.Fatal("the delay never ended")
 	}
 }
 

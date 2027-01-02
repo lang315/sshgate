@@ -14,15 +14,14 @@ import (
 
 // confirmState is the Auto-allow dialog over the editor (Electron's
 // AutoAllowDialog.tsx): what SaveConfirm asked, the refusal shown instead
-// of the warnings, the root check's answer, and Enable's last error. lc
-// restarts Enable's delay when what it shows moves.
+// of the warnings, the root check's answer, and Enable's last error.
 type confirmState struct {
 	ask       model.Confirm
 	refused   string
 	check     *hubapi.AutoCheck
 	checkFail bool
 	err       string
-	lc        *model.ListChanges
+	wait      delay
 	scroll    ui.ScrollState // the consent text, when the window is too small for it
 	seen      float32        // how far down it has been scrolled
 }
@@ -65,10 +64,7 @@ func (a *App) buildConfirm(c *ui.Context) {
 	cf, d := ed.confirm, ed.draft
 	remote := model.RemoteTunnels(a.tunnels, ed.name)
 	key := model.DialogChangeKey(d.AutoAllow, cf.ask.RootNew, cf.ask.SudoNew, d.AutoAllowSudo, cf.check, cf.checkFail, cf.err, remote) + fmt.Sprint(cf.read())
-	guard(c, &cf.lc, key, now)
-	enabled := func(now time.Time) bool {
-		return !ed.busy && cf.read() && model.EnableAllowed(cf.refused, cf.lc.At, now)
-	}
+	ok := a.guard(c, &cf.wait, key) && !ed.busy && cf.read() && cf.refused == ""
 	name := model.DisplayText(ed.name)
 	title := "Auto-allow AI commands on " + name
 	answer := 0 // 1 enable, 2 cancel
@@ -104,7 +100,7 @@ func (a *App) buildConfirm(c *ui.Context) {
 				ui.Text(c, model.DisplayText(cf.err)).TextColor(t.Danger)
 			}
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if decisionButton(c, "Enable", "Enable", enabled(now), toneDanger) && enabled(a.Now()) {
+				if decisionButton(c, "Enable", "Enable", ok, toneDanger) {
 					answer = 1
 				}
 				if ui.PrimaryButton(c, "Cancel").AutoFocus().Clicked() {
@@ -189,16 +185,13 @@ func (a *App) buildConfirmBody(c *ui.Context, cf *confirmState, d model.HostDraf
 // buildPaused is the paused banner (Electron's AutoAllowPaused), on the
 // Hosts tab and in the AI column: after an unlock, forever grants wait for
 // Resume. Resume is mouse-only and waits AllowDelay after this banner shows
-// or its hosts change; *lc is this placement's delay. Stop is a plain button.
-func (a *App) buildPaused(c *ui.Context, lc **model.ListChanges) {
+// or its hosts change; wait is this placement's delay. Stop is a plain button.
+func (a *App) buildPaused(c *ui.Context, wait *delay) {
 	hosts := model.PausedHosts(a.servers)
 	if len(hosts) == 0 {
-		*lc = nil
 		return
 	}
-	now := a.Now()
-	key := strings.Join(hosts, "\n")
-	ok := guard(c, lc, key, now)
+	ok := a.guard(c, wait, strings.Join(hosts, "\n"))
 	names := make([]string, len(hosts))
 	for i, h := range hosts {
 		names[i] = model.DisplayText(h)
@@ -214,7 +207,7 @@ func (a *App) buildPaused(c *ui.Context, lc **model.ListChanges) {
 	}
 	ui.Row(c).Gap(8).Padding(8, 12).Radius(8).Background(tok(c).WaitTint).Role(ui.RoleStatus).Children(func() {
 		ui.Text(c, "Auto-allow is paused on "+strings.Join(names, ", ")+". Once resumed, the AI runs commands and copies files there without asking, also while the app is locked."+sudo).Grow(1)
-		if decisionButton(c, "Resume", "Resume", ok, toneAccent) && model.TrustEnabled((*lc).At, a.Now()) {
+		if decisionButton(c, "Resume", "Resume", ok, toneAccent) {
 			a.setAuto(hosts, "forever", "resume")
 		}
 		if ui.Button(c, "Stop").Clicked() {
