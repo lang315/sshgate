@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Ports of desktop/test/settings.test.ts (Touch ID rows: slice 7).
@@ -41,24 +40,18 @@ func TestLimitCopy(t *testing.T) {
 	}
 }
 
-// SaveAllowed takes the later of open and change as changedAt (ListChanges.At).
 func TestSaveAllowed(t *testing.T) {
-	at := func(ms int) time.Time { return time.UnixMilli(int64(ms)) }
 	for _, tc := range []struct {
 		change, touch, password string
-		busy                    bool
-		changed, now            int
-		want                    bool
+		busy, want              bool
 	}{
-		{"higher", "same", "", false, 1000, 1499, false}, {"higher", "same", "", false, 1000, 1500, true},
-		{"higher", "same", "", false, 2000, 2499, false}, {"higher", "same", "", false, 2000, 2500, true},
-		{"same", "same", "", false, 1000, 9999, false}, {"higher", "same", "", true, 1000, 9999, false}, {"lower", "same", "", false, 1000, 9999, true},
+		{"higher", "same", "", false, true}, {"lower", "same", "", false, true},
+		{"same", "same", "", false, false}, {"higher", "same", "", true, false},
 		// Touch ID alone enables Save; turning it on also needs the master password.
-		{"same", "on", "", false, 1000, 9999, false}, {"same", "on", "pw", false, 1000, 1499, false},
-		{"same", "on", "pw", false, 1000, 1500, true}, {"same", "off", "", false, 1000, 1500, true},
-		{"higher", "on", "", false, 1000, 9999, false}, {"higher", "off", "", true, 1000, 9999, false},
+		{"same", "on", "", false, false}, {"same", "on", "pw", false, true}, {"same", "off", "", false, true},
+		{"higher", "on", "", false, false}, {"higher", "off", "", true, false},
 	} {
-		if got := SaveAllowed(tc.change, tc.touch, tc.password, tc.busy, at(tc.changed), at(tc.now)); got != tc.want {
+		if got := SaveAllowed(tc.change, tc.touch, tc.password, tc.busy); got != tc.want {
 			t.Errorf("%+v: got %v", tc, got)
 		}
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lang315/sshgate/app/hubapi"
@@ -125,12 +124,6 @@ func (n *newDeviceState) ready() bool {
 	return !n.busy && strings.TrimSpace(n.name) != "" && strings.TrimSpace(n.key) != "" && strings.TrimSpace(n.ip) != ""
 }
 
-// deviceDelState is the delete confirm for a device, shown at at.
-type deviceDelState struct {
-	name string
-	at   time.Time
-}
-
 func (a *App) buildInbound(c *ui.Context) {
 	t, p := c.Theme(), tok(c)
 	ui.Scroll(c).Grow(1).Padding(16).Gap(12).Label("Inbound").Children(func() {
@@ -223,7 +216,7 @@ func (a *App) buildDeviceCard(c *ui.Context, p tokens, d hubapi.InboundDevice) {
 		}
 		ui.Row(c).Justify(ui.End).Children(func() {
 			if ui.Button(c, "Delete device").Label("Delete device " + name).Clicked() {
-				a.devDel = &deviceDelState{name: d.Name, at: a.Now()}
+				a.devDel = &deleteState{name: d.Name}
 			}
 		})
 	})
@@ -340,29 +333,7 @@ func (a *App) buildDeviceDelete(c *ui.Context) {
 	if del == nil {
 		return
 	}
-	now := a.Now()
-	ok := model.TrustEnabled(del.at, now)
-	if !ok {
-		c.After(del.at.Add(model.AllowDelay).Sub(now))
-	}
-	answer := 0 // 1 delete, 2 cancel
-	open := true
-	m := modal(c.Key("devdel-"+del.name), &open, func() {
-		ui.Column(c).Width(420).Gap(12).Children(func() {
-			ui.Text(c, "Delete device "+model.DisplayText(del.name)+"? Its key is removed from authorized_keys and it can no longer log in.")
-			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if ui.PrimaryButton(c, "Cancel").AutoFocus().Clicked() {
-					answer = 2
-				}
-				if decisionButton(c, "Delete device", "Delete device", ok, toneDangerFill) && model.TrustEnabled(del.at, a.Now()) {
-					answer = 1
-				}
-			})
-		})
-	}).Label("Confirm delete device")
-	if m.Dismissed() {
-		answer = 2
-	}
+	answer := a.confirmDelete(c, del, "Confirm delete device", "Delete device "+model.DisplayText(del.name)+"? Its key is removed from authorized_keys and it can no longer log in.", "Delete device")
 	if answer == 0 {
 		return
 	}

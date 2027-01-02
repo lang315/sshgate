@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lang315/sshgate/app/hubapi"
 	"github.com/lang315/sshgate/app/hubproc"
+	"github.com/lang315/sshgate/app/model"
 )
 
 func (s *fakeShell) pick(paths ...string) { s.mu.Lock(); s.picks = paths; s.mu.Unlock() }
@@ -434,6 +435,31 @@ func TestQueuedConflictWaitsAgain(t *testing.T) {
 	tt.flush()
 	if params(d, "files.run") != `{"conflict":"skip","id":"f2"}` {
 		t.Fatal(params(d, "files.run"))
+	}
+}
+
+// Coming back to a tab whose dialog waits shows it anew, under a pointer
+// that was on something else.
+func TestConfirmWaitsAgainAfterATabSwitch(t *testing.T) {
+	a, tt, d, c, sh, _ := jobsApp(t)
+	upload(t, tt, sh, "/l/one")
+	note(t, a, tt, "files.planned", plannedNote("f1", 1, 0, 1, "one"))
+	pass(c, tt)
+	id := a.tabs.Active
+	a.Update(func() { a.tabs.Active = model.AuditTab })
+	tt.flush()
+	a.Update(func() { a.tabs.Active = id })
+	tt.flush()
+	_ = tt.Click("Skip existing")
+	tt.flush()
+	if hasCall(d, "files.run") {
+		t.Fatal("the dialog took a click as it came back")
+	}
+	pass(c, tt)
+	clickT(t, tt, "Skip existing")
+	tt.flush()
+	if !hasCall(d, "files.run") {
+		t.Fatal("the delay never ended")
 	}
 }
 

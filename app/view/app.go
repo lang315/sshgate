@@ -42,6 +42,7 @@ type App struct {
 	hubState                                model.HubState
 	hubSince                                time.Time // when restarting began, for the countdown
 	hubGen                                  int       // bumped when the hub stops: replies from the old one are dropped
+	builds                                  int       // Build calls: see delay
 	screenGen                               int       // bumped when another screen shows: see whileScreen
 	refreshGen, refreshApplied              int       // status calls issued, and the newest whose reply was applied
 	status                                  *hubapi.Status
@@ -70,9 +71,8 @@ type App struct {
 	counter      model.PendingCounter
 	col          colState
 	ranLocked    []hubapi.RanLocked // what auto-allow ran while locked, from the unlock reply
-	// The paused banner's Resume delay on the Hosts tab and in the AI
-	// column; nil while that banner is not drawn.
-	pausedHome, pausedCol *model.ListChanges
+	// The paused banner's Resume, on the Hosts tab and in the AI column.
+	pausedHome, pausedCol delay
 	viewKey               string             // "hosts" or "audit": the view built last, for its fade-in
 	viewFading            bool               // the entering view is fading in
 	viewFades, viewStep   int                // fades so far (a fresh Animate key each), and frames of this one
@@ -95,7 +95,7 @@ type App struct {
 	tunnelApplied          int                          // the highest call number whose reply was applied
 	prompts                model.HostKeyPrompts
 	mismatch               *hubapi.HostKey
-	hk                     hkState
+	hk                     delay // Trust in the host-key prompt
 	sends                  []pendingSend
 	sendSeq                int       // numbers Send to tab attempts
 	dialogs                          // dropped together when the ready screen goes
@@ -116,9 +116,9 @@ type dialogs struct {
 	imp      *importState
 	del      *deleteState
 	newKey   *newKeyState
-	keyDel   *keyDelState
+	keyDel   *deleteState
 	newDev   *newDeviceState
-	devDel   *deviceDelState
+	devDel   *deleteState
 	settings *settingsState
 	secrets  map[string]*secretForm // by request id: the values typed into secrets cards
 }
@@ -504,10 +504,9 @@ func (a *App) setAuto(names []string, mode, verb string) {
 // Build routes to the screen ScreenFor picks; Tasks 6-8 draw them.
 func (a *App) Build(c *ui.Context) {
 	a.init()
+	a.builds++
 	if a.screen != model.ScreenReady {
 		a.col.mounted = false // re-entering ready is a fresh mount: the Allow delay restarts
-		a.hk.mounted = false  // and so does the Trust delay of a prompt the lock screen hid
-		a.pausedHome, a.pausedCol = nil, nil
 	}
 	switch a.screen {
 	case model.ScreenHub:

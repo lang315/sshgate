@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lang315/sshgate/app/hubapi"
@@ -438,46 +437,15 @@ func (a *App) forgetKey() {
 	})
 }
 
-// deleteState is the delete confirm for name, shown at at: its Delete
-// waits AllowDelay, so a double click on the card cannot confirm it.
-type deleteState struct {
-	name string
-	at   time.Time
-}
+func (a *App) askDelete(name string) { a.del = &deleteState{name: name} }
 
-func (a *App) askDelete(name string) { a.del = &deleteState{name: name, at: a.Now()} }
-
-// buildDeleteConfirm is Electron's window.confirm before servers.delete:
-// Cancel has the focus, so Enter and Esc keep the host, and Delete host is
-// mouse-only.
+// buildDeleteConfirm asks before servers.delete.
 func (a *App) buildDeleteConfirm(c *ui.Context) {
 	del := a.del
 	if del == nil {
 		return
 	}
-	now := a.Now()
-	ok := model.TrustEnabled(del.at, now)
-	if !ok {
-		c.After(del.at.Add(model.AllowDelay).Sub(now))
-	}
-	answer := 0 // 1 delete, 2 cancel
-	open := true
-	m := modal(c.Key("del-"+del.name), &open, func() {
-		ui.Column(c).Width(420).Gap(12).Children(func() {
-			ui.Text(c, "Delete "+model.DisplayText(del.name)+"? Its saved passwords and host key are removed and its open tabs close.")
-			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if ui.PrimaryButton(c, "Cancel").AutoFocus().Clicked() {
-					answer = 2
-				}
-				if decisionButton(c, "Delete host", "Delete host", ok, toneDangerFill) && model.TrustEnabled(del.at, a.Now()) {
-					answer = 1
-				}
-			})
-		})
-	}).Label("Confirm delete")
-	if m.Dismissed() {
-		answer = 2
-	}
+	answer := a.confirmDelete(c, del, "Confirm delete", "Delete "+model.DisplayText(del.name)+"? Its saved passwords and host key are removed and its open tabs close.", "Delete host")
 	if answer == 0 {
 		return
 	}

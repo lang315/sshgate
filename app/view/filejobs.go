@@ -349,7 +349,7 @@ func raisedList(c *ui.Context, names func()) {
 // unless a name dialog is open (it waits its turn): the conflict dialog for
 // an upload or download, the delete dialog for a delete. The decisive
 // buttons are mouse-only and wait AllowDelay after the dialog shows a new
-// job; Cancel has the keyboard, Enter and Esc cancel.
+// job, or the same one again; Cancel has the keyboard, Enter and Esc cancel.
 func (a *App) buildFileConfirm(c *ui.Context, v *filesTab) {
 	var j *fileJob
 	for _, x := range v.jobs {
@@ -359,11 +359,10 @@ func (a *App) buildFileConfirm(c *ui.Context, v *filesTab) {
 		}
 	}
 	if j == nil || v.name != nil {
-		v.confirm = nil // only the active tab builds, so a tab switch keeps the old delay; a dialog dropped here starts a fresh one
 		return
 	}
 	th := c.Theme()
-	ok := guard(c, &v.confirm, j.id, a.Now())
+	ok := a.guard(c, &v.confirm, j.id)
 	p := *j.planned
 	choice := ""
 	open := true
@@ -445,9 +444,7 @@ func (a *App) buildFileConfirm(c *ui.Context, v *filesTab) {
 		a.cancelConfirm(j, "Cancelled")
 		v.ls.Handle.Focus()
 	default:
-		if model.TrustEnabled(v.confirm.At, a.Now()) {
-			a.runJob(j, choice)
-			v.ls.Handle.Focus()
-		}
+		a.runJob(j, choice)
+		v.ls.Handle.Focus()
 	}
 }
