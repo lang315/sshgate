@@ -19,6 +19,7 @@ sshgate started as a Go rewrite of [tufantunc/ssh-mcp](https://github.com/tufant
 - [The desktop app](#the-desktop-app)
 - [Safety model](#safety-model)
 - [Tools the AI gets](#tools-the-ai-gets)
+- [Running a project's services on another machine](#running-a-projects-services-on-another-machine)
 - [Approving without the app: `hub --cli`](#approving-without-the-app-hub---cli)
 - [Standalone mode: `--host`](#standalone-mode---host)
 - [Files and environment variables](#files-and-environment-variables)
@@ -188,12 +189,53 @@ Through the bridge the AI also gets `upload` and `download` (not in `--host` mod
 - The server needs git, not a GitHub login. After an update, restart the app: an older one still stops a command after 600 seconds.
 - The file names your servers and folders. Leave it out of a public repository.
 
+`dev-up` and `dev-down` (bridge only) run a project's services on another machine and open their ports here: see [the next section](#running-a-projects-services-on-another-machine).
+
 - Each command runs in a fresh non-interactive shell, so `cd` and environment variables do not carry over between calls; combine steps into one command. The exception is a server with a saved **su** password: its commands run inside one persistent root shell.
 - The result is `exit code: N`, then `stdout:` and `stderr:` sections. A non-zero exit code is a normal result, not a tool error.
 - Values that look like secrets are replaced by `[REDACTED:<kind>]`, where the kind is `private_key`, `password`, `secret`, `auth_header`, `url_password` or `token`; a key and its separator stay (`DB_PASSWORD=[REDACTED:password]`). The result then ends with one line such as `note: sshgate redacted 3 values (private_key ×1, password ×2); the values are withheld from AI clients`. Saved secrets show as `***` and are not counted. The same applies in standalone `--host` mode.
 - The `description` is shown to you and written to the audit log. It is never executed.
 
 **Client timeouts.** Claude Code does not give up before the approval window (5 minutes, 15 for `request-secrets`): its hard per-call limit (`MCP_TOOL_TIMEOUT`) defaults to about 28 hours, and its idle limit for stdio servers is 30 minutes. Other clients may use shorter timeouts; raise them above the window if calls fail while a request is still waiting.
+
+## Running a project's services on another machine
+
+`dev-up` starts a project's services on a saved server and makes them answer on `127.0.0.1` here, so Postgres, Redis and the rest use that machine's memory while you edit and run one service on this one.
+
+**Set up the other machine once.** Use a Linux machine with no production work on it. Windows and macOS are not tested for this.
+
+1. Install git and Docker with the Compose plugin, and let the login user run `docker`. That user is then as good as root there.
+2. Make Docker publish ports on that machine's `127.0.0.1` by default, not on its network. Put this in `/etc/docker/daemon.json` and restart Docker. `ip` covers Docker's own default network, the rest the networks Compose creates from then on. A compose file that writes `0.0.0.0:` itself is still open. Use Docker 28 or later: before it, other machines on the same local network segment could reach these ports anyway.
+
+   ```json
+   { "ip": "127.0.0.1", "default-network-opts": { "bridge": { "com.docker.network.bridge.host_binding_ipv4": "127.0.0.1" } } }
+   ```
+
+3. Add the server in the app, open a terminal once to trust its host key, and tick **Visible to AI**.
+
+**Set up the project.** Put `.sshgate-dev.json` in its folder, one entry per server, and leave it out of a public repository:
+
+```json
+{
+  "dev-box": {
+    "dir": "/home/me/dev/app",
+    "up": "docker compose -f compose.yml -f compose.dev.yml up -d --build --wait",
+    "down": "docker compose -f compose.yml -f compose.dev.yml down",
+    "ports": ["5432", "6379", "8080:80"]
+  }
+}
+```
+
+- `dir` is a folder only for this. Its parent must exist; `dev-up` makes the folder itself and refuses one it did not make. Files made or changed there, such as `.env` or a database folder, are never overwritten: if a commit would, `dev-up` stops and names them. Each project needs its own `dir`, with a different last folder name, which Compose uses as the project name.
+- `up` and `down` follow the rules of `run-ci`'s `command`. `timeoutSec` (1–3600, default 1800) is for `up`.
+- `ports` are `"PORT"` or `"HERE:THERE"`, `HERE` at least 1024, up to 32. The compose files must publish each one on the server; if yours does not publish the database, add a small `compose.dev.yml` that does.
+
+**Use it.** Ask the agent to run `dev-up`. It asks you up to four times: the upload, the checkout, `up`, and the ports. Auto-allow covers the first three, never the ports. If `up` needs a `.env`, the agent asks for the values with `request-secrets`.
+
+- **An open port has no further approval**: any program on this computer, AI agents included, can use it until it is closed. The request says so.
+- The ports are in the server's **Tunnels** tab under the project's folder, with a **Stop** button. They reconnect after a dropped connection; while the vault is locked they wait for the unlock.
+- Services keep running when you quit the app; the ports close. (Closing the window keeps both: the app stays in the menu bar.) `dev-down` runs `down` and closes the ports. sshgate deletes no data, and `docker compose down` keeps volumes.
+- The server runs committed work, not your edits, and nothing there can call a service on this machine.
 
 ## Approving without the app: `hub --cli`
 

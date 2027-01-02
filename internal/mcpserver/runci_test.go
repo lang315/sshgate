@@ -21,6 +21,8 @@ type ciServer struct {
 	log    []map[string]any
 	shell  []string // the login shell and its flags; default sh
 	answer func(command string) map[string]any
+	refuse string                                             // an upload, or the exec with this in its description, is denied
+	ports  func(method string, p map[string]any) (any, error) // openPorts and closePorts; nil: a hub without them
 }
 
 func (c *ciServer) dial(context.Context) (net.Conn, error) {
@@ -28,10 +30,13 @@ func (c *ciServer) dial(context.Context) (net.Conn, error) {
 	s := rpc.NewServer()
 	s.HandleRequest("upload", func(_ context.Context, raw json.RawMessage) (any, error) {
 		var p struct {
-			Root          string
-			Local, Remote []string
+			Root, Description string
+			Local, Remote     []string
 		}
 		json.Unmarshal(raw, &p)
+		if c.refuse != "" && strings.Contains(p.Description, c.refuse) {
+			return nil, &rpc.Error{Code: -32000, Message: "Denied by user"}
+		}
 		b, err := os.ReadFile(filepath.Join(p.Root, p.Local[0]))
 		if err == nil {
 			err = os.WriteFile(filepath.Join(p.Remote[0], filepath.Base(p.Local[0])), b, 0o600)
@@ -45,6 +50,9 @@ func (c *ciServer) dial(context.Context) (net.Conn, error) {
 		var p map[string]any
 		json.Unmarshal(raw, &p)
 		c.log = append(c.log, p)
+		if d, _ := p["description"].(string); c.refuse != "" && strings.Contains(d, c.refuse) {
+			return nil, &rpc.Error{Code: -32000, Message: "Denied by user"}
+		}
 		command := p["command"].(string)
 		if c.answer != nil {
 			if r := c.answer(command); r != nil {
@@ -61,6 +69,15 @@ func (c *ciServer) dial(context.Context) (net.Conn, error) {
 		cmd.Run()
 		return map[string]any{"exitCode": cmd.ProcessState.ExitCode(), "stdout": out.String(), "stderr": errb.String(), "durationMs": 83000}, nil
 	})
+	for _, m := range []string{"openPorts", "closePorts"} {
+		if c.ports != nil {
+			s.HandleRequest(m, func(_ context.Context, raw json.RawMessage) (any, error) {
+				var p map[string]any
+				json.Unmarshal(raw, &p)
+				return c.ports(m, p)
+			})
+		}
+	}
 	go s.Serve(context.Background(), server, server)
 	return client, nil
 }
@@ -281,11 +298,11 @@ func TestCIShellWindowsIgnoresLoginRepo(t *testing.T) {
 }
 
 func TestPlanCIWindows(t *testing.T) {
-	p := planCI("/C:/Users/me/ci/app", "go vet ./...", "feat/x", "0123abc")
-	want := ciPlan{Dest: "/C:/Users/me/ci", Name: ".app.sshgate-ci.bundle",
-		Checkout: `git -c "alias.sshgate-ci=!unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; { test -f 'C:/Users/me/ci/app/.git/sshgate-ci' || { mkdir 'C:/Users/me/ci/app' && git init -q 'C:/Users/me/ci/app' && git -C 'C:/Users/me/ci/app' config core.autocrlf false && touch 'C:/Users/me/ci/app/.git/sshgate-ci'; }; } && cd 'C:/Users/me/ci/app' && git fetch -q --no-tags 'C:/Users/me/ci/.app.sshgate-ci.bundle' refs/heads/feat/x && git checkout -q -f --detach 0123abc && git clean -q -ffd" sshgate-ci`,
-		Run:      `git -c "alias.sshgate-ci=!unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; cd 'C:/Users/me/ci/app' || exit 1; go vet ./..." sshgate-ci`}
-	if p != want {
-		t.Fatalf("got %+v\nwant %+v", p, want)
+	p := planCheckout("ci", "/C:/Users/me/ci/app", "feat/x", "0123abc")
+	want := checkoutPlan{Dest: "/C:/Users/me/ci", Name: ".app.sshgate-ci.bundle",
+		Command: `git -c "alias.sshgate-ci=!unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; { test -f 'C:/Users/me/ci/app/.git/sshgate-ci' || { mkdir 'C:/Users/me/ci/app' && git init -q 'C:/Users/me/ci/app' && git -C 'C:/Users/me/ci/app' config core.autocrlf false && touch 'C:/Users/me/ci/app/.git/sshgate-ci'; }; } && cd 'C:/Users/me/ci/app' && git fetch -q --no-tags 'C:/Users/me/ci/.app.sshgate-ci.bundle' refs/heads/feat/x && git checkout -q -f --detach 0123abc && git clean -q -ffd" sshgate-ci`}
+	run, wantRun := runIn("/C:/Users/me/ci/app", "go vet ./..."), `git -c "alias.sshgate-ci=!unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE; cd 'C:/Users/me/ci/app' || exit 1; go vet ./..." sshgate-ci`
+	if p != want || run != wantRun {
+		t.Fatalf("got %+v\n%s\nwant %+v\n%s", p, run, want, wantRun)
 	}
 }

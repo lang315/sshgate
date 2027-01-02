@@ -8,3 +8,5 @@
 app/sshgate-app
 # run-ci's servers and folders; this repository is public
 /.sshgate-ci.json
+# dev-up's, for the same reason
+/.sshgate-dev.json
