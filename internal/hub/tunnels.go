@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -22,30 +23,42 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// liveTunnel is a tunnel that is starting, running, or ended with an error
-// (kept so tunnels.list can show why). A stopped tunnel has no entry.
+// liveTunnel is a tunnel that is starting, running, reconnecting, or ended
+// with an error (kept so tunnels.list can show why). A stopped tunnel has no
+// entry.
 type liveTunnel struct {
-	server string
-	def    config.Tunnel
-	target string // user@host:port, for audit
-	status string // starting, running, error
-	err    string
-	fwd    *tunnel.Forward
-	notify *time.Timer // pending conns-only tunnels.state
+	server  string
+	def     config.Tunnel
+	target  string // user@host:port it started on; a reconnect goes nowhere else
+	hostKey string // the pin it started on
+	status  string // starting, running, reconnecting, error
+	err     string // why it ended, or what a reconnect waits for
+	fwd     *tunnel.Forward
+	notify  *time.Timer   // pending conns-only tunnels.state
+	ended   chan struct{} // closed by endTunnel
+}
+
+// active is a tunnel that runs, or will unless it is stopped. The caller
+// holds ts.mu.
+func (lt *liveTunnel) active() bool {
+	return lt.status == "starting" || lt.status == "running" || lt.status == "reconnecting"
 }
 
 // Lock order: evMu, then mu; never take evMu while holding mu. evMu
 // serialises every tunnel state change's audit record and tunnels.state
 // with every other's, so both go out in the order the changes happened. It
 // is held across fwd.Close, audit, and the sink, and nothing under it takes
-// h.mu. mu guards live, every liveTunnel field, and waiters.
+// h.mu. mu guards live, every liveTunnel field, redial, and waiters.
 type tunnelSet struct {
 	evMu    sync.Mutex
 	mu      sync.Mutex
-	live    map[string]*liveTunnel // server + "\x00" + id
+	live    map[string]*liveTunnel  // server + "\x00" + id
+	redial  map[string]*redialState // by server, while its tunnels reconnect
 	waiters map[*ssh.Client]chan struct{}
 	sink    func(tunnelState)
 	sinkGen uint64
+
+	tick, retryFirst time.Duration // see tunnelretry.go
 }
 
 type tunnelState struct {
@@ -57,7 +70,7 @@ type tunnelState struct {
 }
 
 func newTunnelSet() *tunnelSet {
-	return &tunnelSet{live: map[string]*liveTunnel{}, waiters: map[*ssh.Client]chan struct{}{}}
+	return &tunnelSet{live: map[string]*liveTunnel{}, redial: map[string]*redialState{}, waiters: map[*ssh.Client]chan struct{}{}, tick: tunnelTick, retryFirst: tunnelRetryFirst}
 }
 
 // clientDone returns a channel closed when client.Wait returns, starting the
@@ -144,8 +157,8 @@ func (ts *tunnelSet) connsChanged(key string) {
 	})
 }
 
-// end stops lt if it is still the live entry for its key, whether it is
-// running or still starting (a dial in flight has no fwd yet, so there is
+// endTunnel stops lt if it is still the live entry for its key, whether it is
+// running, reconnecting or still starting (a dial in flight has no fwd yet, so there is
 // nothing to Close there, but the entry must still be ended rather than
 // left to finish invisibly against a deleted or edited server). reason ""
 // means stopped by the author (entry removed); anything else leaves an
@@ -156,15 +169,16 @@ func (h *Hub) endTunnel(lt *liveTunnel, reason string) {
 	ts.evMu.Lock()
 	defer ts.evMu.Unlock()
 	ts.mu.Lock()
-	if ts.live[key] != lt || (lt.status != "running" && lt.status != "starting") {
+	if ts.live[key] != lt || !lt.active() {
 		ts.mu.Unlock()
 		return
 	}
+	close(lt.ended)
 	if lt.notify != nil {
 		lt.notify.Stop()
 		lt.notify = nil
 	}
-	fwd := lt.fwd // nil while still starting
+	fwd := lt.fwd // nil while starting or reconnecting
 	if reason == "" {
 		delete(ts.live, key)
 		lt.status = "stopped"
@@ -228,6 +242,12 @@ func (h *Hub) auditTunnel(r broker.TunnelRecord) {
 	if h.audit != nil {
 		r.Time = time.Now()
 		_ = h.audit.WriteTunnel(r)
+	}
+}
+
+func (h *Hub) logTunnel(server, id string, detail error) {
+	if detail != nil {
+		fmt.Fprintf(os.Stderr, "tunnel %s/%s: %v\n", server, id, detail)
 	}
 }
 
@@ -303,7 +323,7 @@ func (h *Hub) tunnelRunning(server, id string) bool {
 	h.tunnels.mu.Lock()
 	defer h.tunnels.mu.Unlock()
 	lt := h.tunnels.live[tunnelKey(server, id)]
-	return lt != nil && (lt.status == "running" || lt.status == "starting")
+	return lt != nil && lt.active()
 }
 
 // SaveTunnel adds (empty ID) or replaces one of server's tunnels. It refuses
@@ -429,9 +449,9 @@ func (h *Hub) StartTunnel(server, id string) error {
 		return errors.New("tunnel not found")
 	}
 	key := tunnelKey(server, id)
-	lt := &liveTunnel{server: server, def: def, target: fmt.Sprintf("%s@%s:%d", dc.User, dc.Host, dc.Port), status: "starting"}
+	lt := &liveTunnel{server: server, def: def, target: target(dc), hostKey: dc.HostKey, status: "starting", ended: make(chan struct{})}
 	h.tunnels.mu.Lock()
-	if cur := h.tunnels.live[key]; cur != nil && (cur.status == "running" || cur.status == "starting") {
+	if cur := h.tunnels.live[key]; cur != nil && cur.active() {
 		h.tunnels.mu.Unlock()
 		return errors.New("the tunnel is already running")
 	}
@@ -445,9 +465,7 @@ func (h *Hub) StartTunnel(server, id string) error {
 	// (stopped, or "server changed"): that end was audited and sent, so
 	// fail keeps its reason and writes nothing.
 	fail := func(msg string, detail error) error {
-		if detail != nil {
-			fmt.Fprintf(os.Stderr, "tunnel %s/%s: %v\n", server, id, detail)
-		}
+		h.logTunnel(server, id, detail)
 		h.tunnels.evMu.Lock()
 		defer h.tunnels.evMu.Unlock()
 		h.tunnels.mu.Lock()
@@ -467,8 +485,30 @@ func (h *Hub) StartTunnel(server, id string) error {
 		h.tunnels.emit(server, id)
 		return errors.New(msg)
 	}
+	client, fwd, f := h.connectTunnel(def, server, dc)
+	if f != nil {
+		return fail(f.msg, f.detail)
+	}
+	if up, err := h.tunnelUp(lt, fwd, "starting"); !up {
+		return err
+	}
+	go h.watchTunnel(lt, client, fwd)
+	return nil
+}
+
+// tunnelFail is why connectTunnel gave up: msg for the author, detail for
+// stderr and the audit, retry when the same attempt can work later, dial when
+// it is the server's connection that failed, not this tunnel's port.
+type tunnelFail struct {
+	msg         string
+	detail      error
+	retry, dial bool
+}
+
+// connectTunnel dials server (or uses its open connection) and binds def.
+func (h *Hub) connectTunnel(def config.Tunnel, server string, dc sshx.DialConfig) (*ssh.Client, *tunnel.Forward, *tunnelFail) {
 	if dc.HostKey == "" {
-		return fail("open a terminal to this host once to trust its host key", nil)
+		return nil, nil, &tunnelFail{msg: "open a terminal to this host once to trust its host key"}
 	}
 	mgr := h.Registry().Get(server, dc)
 	mgr.StartKeepalive(30*time.Second, nil)
@@ -476,16 +516,20 @@ func (h *Hub) StartTunnel(server, id string) error {
 	var unknown *sshx.HostKeyUnknownError
 	switch {
 	case errors.As(err, &unknown):
-		return fail("open a terminal to this host once to trust its host key", err)
+		return nil, nil, &tunnelFail{msg: "open a terminal to this host once to trust its host key", detail: err, dial: true}
 	case errors.Is(err, sshx.ErrHostKeyMismatch):
-		return fail("host key changed", err)
+		return nil, nil, &tunnelFail{msg: "host key changed", detail: err, dial: true}
 	case err != nil:
-		return fail("connection failed", err)
+		return nil, nil, &tunnelFail{msg: "connection failed", detail: err, retry: networkError(err), dial: true}
 	}
 	if afterTunnelDialed != nil {
 		afterTunnelDialed()
 	}
-	onConns := func() { h.tunnels.connsChanged(key) }
+	onConns := func() { h.tunnels.connsChanged(tunnelKey(server, def.ID)) }
+	busy := fmt.Sprintf("port %d is already in use", def.ListenPort)
+	if def.Kind != "remote" && portAnswers(def.ListenPort) {
+		return nil, nil, &tunnelFail{msg: busy, detail: errors.New("another program answers on this port")}
+	}
 	var fwd *tunnel.Forward
 	switch def.Kind {
 	case "local":
@@ -497,41 +541,66 @@ func (h *Hub) StartTunnel(server, id string) error {
 	}
 	switch {
 	case err != nil && addrInUse(err):
-		return fail(fmt.Sprintf("port %d is already in use", def.ListenPort), err)
+		return nil, nil, &tunnelFail{msg: busy, detail: err}
 	case err != nil && def.Kind == "remote":
-		return fail("the server refused the remote forward", err)
+		// On a reconnect the server may still hold the port for the dead session.
+		return nil, nil, &tunnelFail{msg: "the server refused the remote forward", detail: err, retry: true}
 	case err != nil:
-		return fail(err.Error(), err)
+		return nil, nil, &tunnelFail{msg: err.Error(), detail: err}
 	}
-	// The start record and "running" go out under evMu, so an end racing
-	// this (stop, delete, server changed) is audited and sent after them.
-	h.tunnels.evMu.Lock()
-	h.tunnels.mu.Lock()
-	if h.tunnels.live[key] != lt || lt.status != "starting" { // ended while the dial ran
-		err := startCutOff(lt)
-		h.tunnels.mu.Unlock()
-		h.tunnels.evMu.Unlock()
-		fwd.Close()
-		return err
+	return client, fwd, nil
+}
+
+// networkError is a dial that failed on the way to the server, or that an
+// edit of the server cut short. A refused login is not one.
+func networkError(err error) bool {
+	var login *sshx.LoginError
+	if errors.As(err, &login) {
+		return false
 	}
-	lt.fwd, lt.status = fwd, "running"
-	h.tunnels.mu.Unlock()
-	h.auditTunnel(broker.TunnelRecord{Phase: "start", Server: server, Target: lt.target, ID: id,
-		TunnelKind: def.Kind, Listen: listenAddr(def), To: toAddr(def)})
-	h.tunnels.emit(server, id)
-	h.tunnels.evMu.Unlock()
-	gone := h.tunnels.clientDone(client)
-	go func() {
-		select {
-		case <-gone:
-			h.endTunnel(lt, "connection lost")
-		case <-fwd.Done():
-			if fwd.Err() != nil {
-				h.endTunnel(lt, "connection lost")
-			}
+	var ne net.Error
+	return errors.As(err, &ne) || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// portAnswers is whether a program here already serves port. Binding
+// 127.0.0.1 does not tell: on macOS it succeeds while another program listens
+// on 0.0.0.0, [::] or [::1], and "localhost" then reaches either of the two.
+func portAnswers(port int) bool {
+	for _, ip := range []string{"127.0.0.1", "::1"} {
+		c, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), time.Second)
+		if err != nil {
+			continue
 		}
-	}()
-	return nil
+		self := c.LocalAddr().String() == c.RemoteAddr().String() // a free ephemeral port can connect to itself
+		c.Close()
+		if !self {
+			return true
+		}
+	}
+	return false
+}
+
+// tunnelUp makes lt, still in status from, run on fwd. The start record and
+// "running" go out under evMu, so an end racing this (stop, delete, server
+// changed) is audited and sent after them. When lt was ended meanwhile, fwd
+// is closed and err is startCutOff's.
+func (h *Hub) tunnelUp(lt *liveTunnel, fwd *tunnel.Forward, from string) (up bool, err error) {
+	ts := h.tunnels
+	ts.evMu.Lock()
+	defer ts.evMu.Unlock()
+	ts.mu.Lock()
+	if ts.live[tunnelKey(lt.server, lt.def.ID)] != lt || lt.status != from {
+		err := startCutOff(lt)
+		ts.mu.Unlock()
+		fwd.Close()
+		return false, err
+	}
+	lt.fwd, lt.status, lt.err = fwd, "running", ""
+	ts.mu.Unlock()
+	h.auditTunnel(broker.TunnelRecord{Phase: "start", Server: lt.server, Target: lt.target, ID: lt.def.ID,
+		TunnelKind: lt.def.Kind, Listen: listenAddr(lt.def), To: toAddr(lt.def)})
+	ts.emit(lt.server, lt.def.ID)
+	return true, nil
 }
 
 func (h *Hub) StopTunnel(server, id string) {

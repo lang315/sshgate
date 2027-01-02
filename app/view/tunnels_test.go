@@ -159,6 +159,25 @@ func TestTunnelDialogChecksThenSaves(t *testing.T) {
 	}
 }
 
+// A dropped tunnel says what it waits for and can only be stopped.
+func TestTunnelReconnectingRow(t *testing.T) {
+	a, tt, d, _ := tunnelsApp(t, pgTunnel("running", 2))
+	openTunnelsTab(t, a, tt)
+	note(t, a, tt, "tunnels.state", map[string]any{"server": "box", "id": "a1", "status": "reconnecting", "error": "reconnects after unlock", "conns": 0})
+	if !tt.HasText("reconnecting: reconnects after unlock") || tt.HasText("Start") {
+		t.Fatalf("%q", tt.Texts())
+	}
+	clickT(t, tt, "Edit pg")
+	if tt.HasText("Edit tunnel") {
+		t.Fatal("a reconnecting tunnel can be edited")
+	}
+	clickT(t, tt, "Stop pg")
+	tt.flush()
+	if got := d.sentList(); !slices.Equal(got, []string{`tunnels.stop {"id":"a1","server":"box"}`}) {
+		t.Fatalf("%q", got)
+	}
+}
+
 func TestTunnelEditStartAndDelete(t *testing.T) {
 	pg := pgTunnel("error", 0)
 	pg.Error = "port 5433 is already in use"

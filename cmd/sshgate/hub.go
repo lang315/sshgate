@@ -63,8 +63,8 @@ func runHub(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer h.Close()
 	defer h.Registry().CloseAll()
+	defer h.Close() // first: it stops the tunnels, which would reconnect
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

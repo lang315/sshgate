@@ -126,9 +126,12 @@ func TestRemoteTunnels(t *testing.T) {
 	r := func(server, id, status string, port int) hubapi.TunnelView {
 		return hubapi.TunnelView{Server: server, Tunnel: hubapi.Tunnel{ID: id, Kind: "remote", ListenPort: port, TargetHost: "localhost", TargetPort: 22}, Status: status}
 	}
-	list := []hubapi.TunnelView{r("box", "a", "running", 2222), r("box", "b", "stopped", 3333), r("db", "c", "running", 4444), dynView("box", "d", 1080, "running", 0), r("box", "e", "running", 5555)}
+	list := []hubapi.TunnelView{r("box", "a", "running", 2222), r("box", "b", "stopped", 3333), r("db", "c", "running", 4444), dynView("box", "d", 1080, "running", 0), r("box", "e", "reconnecting", 5555)}
 	if got := RemoteTunnels(list, "box"); !reflect.DeepEqual(got, []string{"R server 127.0.0.1:2222 → localhost:22", "R server 127.0.0.1:5555 → localhost:22"}) {
 		t.Fatalf("%q", got)
+	}
+	if n := RunningTunnels(list, "box"); n != 3 {
+		t.Fatalf("badge %d", n)
 	}
 	if got := RemoteTunnels(list, "none"); got != nil {
 		t.Fatalf("%q", got)

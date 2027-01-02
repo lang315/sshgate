@@ -9,6 +9,7 @@ package sshtest
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -44,13 +45,19 @@ type Server struct {
 	sftpStats          int                // SFTP stat and fstat requests so far
 	sftpLive           int                // accepted sftp channels (served or stalled) not yet closed
 	conns              int                // SSH connections that finished the handshake
-	sftpRefuseFrom     int                // 0: off; else requests numbered above sftpRefuseFrom-1 are refused
-	sftpStallFrom      int                // 0: off; else requests numbered above sftpStallFrom-1 are stalled
-	sftpDeny           []string           // FileCmd methods refused with permission denied (see DenySFTP)
-	sftpOnOpen         func(p string)     // called with the root-relative path of each file opened for writing
-	mkdirGate          chan struct{}      // nil: ungated; else each Mkdir reply waits for one value (see GateMkdir)
-	refuseFwd          bool               // tcpip-forward always fails
-	stallDirect        bool               // direct-tcpip channel opens are never answered
+	live               map[*ssh.ServerConn]bool
+	refuseAuth         bool           // every login is refused
+	authTries          int            // logins refused by refuseAuth
+	hangUp             bool           // a refused login also closes its connection
+	silent             bool           // accept and never answer
+	Silenced           chan struct{}  // gets a value when a connection arrives while silent
+	sftpRefuseFrom     int            // 0: off; else requests numbered above sftpRefuseFrom-1 are refused
+	sftpStallFrom      int            // 0: off; else requests numbered above sftpStallFrom-1 are stalled
+	sftpDeny           []string       // FileCmd methods refused with permission denied (see DenySFTP)
+	sftpOnOpen         func(p string) // called with the root-relative path of each file opened for writing
+	mkdirGate          chan struct{}  // nil: ungated; else each Mkdir reply waits for one value (see GateMkdir)
+	refuseFwd          bool           // tcpip-forward always fails
+	stallDirect        bool           // direct-tcpip channel opens are never answered
 }
 
 // Listen starts a server without the testing package. stop closes it.
@@ -60,7 +67,7 @@ func Listen() (*Server, func(), error) {
 		return nil, nil, err
 	}
 	s := &Server{Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port,
-		Execs: make(chan string, 16), Release: make(chan struct{}), done: make(chan struct{})}
+		Execs: make(chan string, 16), Release: make(chan struct{}), done: make(chan struct{}), Silenced: make(chan struct{}, 1)}
 	if err := s.rotate(); err != nil {
 		ln.Close()
 		return nil, nil, err
@@ -83,9 +90,17 @@ func Listen() (*Server, func(), error) {
 				return
 			}
 			s.mu.Lock()
-			cfg := s.cfg
+			cfg, silent := *s.cfg, s.silent
 			s.mu.Unlock()
-			go s.serveConn(nc, cfg)
+			if silent {
+				go func() { <-s.done; nc.Close() }()
+				select {
+				case s.Silenced <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			go s.serveConn(nc, &cfg)
 		}
 	}()
 	return s, stop, nil
@@ -114,10 +129,7 @@ func (s *Server) rotate() error {
 	if err != nil {
 		return err
 	}
-	cfg := &ssh.ServerConfig{
-		PasswordCallback:  func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, nil },
-		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) { return nil, nil },
-	}
+	cfg := &ssh.ServerConfig{} // serveConn adds the login callbacks
 	cfg.AddHostKey(signer)
 	s.mu.Lock()
 	s.cfg = cfg
@@ -232,9 +244,43 @@ func (s *Server) SFTPLive() int { s.mu.Lock(); defer s.mu.Unlock(); return s.sft
 // Conns is how many SSH connections have completed the handshake.
 func (s *Server) Conns() int { s.mu.Lock(); defer s.mu.Unlock(); return s.conns }
 
+// DropConns closes every open connection, as a network cut would.
+func (s *Server) DropConns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for c := range s.live {
+		c.Close()
+	}
+}
+
+// RefuseAuth makes every later login fail; AuthTries counts them.
+func (s *Server) RefuseAuth()    { s.mu.Lock(); s.refuseAuth = true; s.mu.Unlock() }
+func (s *Server) AuthTries() int { s.mu.Lock(); defer s.mu.Unlock(); return s.authTries }
+
+// HangUpOnAuth makes every later login close its connection with no answer.
+func (s *Server) HangUpOnAuth() { s.mu.Lock(); s.refuseAuth, s.hangUp = true, true; s.mu.Unlock() }
+
+// Silence makes the server accept connections and never answer on them.
+func (s *Server) Silence() { s.mu.Lock(); s.silent = true; s.mu.Unlock() }
+
+func (s *Server) login(conn net.Conn) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.refuseAuth {
+		return nil
+	}
+	s.authTries++
+	if s.hangUp {
+		conn.Close()
+	}
+	return errors.New("refused")
+}
+
 func (s *Server) sftpLiveAdd(n int) { s.mu.Lock(); s.sftpLive += n; s.mu.Unlock() }
 
 func (s *Server) serveConn(nc net.Conn, cfg *ssh.ServerConfig) {
+	cfg.PasswordCallback = func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, s.login(nc) }
+	cfg.PublicKeyCallback = func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) { return nil, s.login(nc) }
 	conn, chans, reqs, err := ssh.NewServerConn(nc, cfg)
 	if err != nil {
 		nc.Close()
@@ -242,7 +288,12 @@ func (s *Server) serveConn(nc net.Conn, cfg *ssh.ServerConfig) {
 	}
 	s.mu.Lock()
 	s.conns++
+	if s.live == nil {
+		s.live = map[*ssh.ServerConn]bool{}
+	}
+	s.live[conn] = true
 	s.mu.Unlock()
+	defer func() { s.mu.Lock(); delete(s.live, conn); s.mu.Unlock() }()
 	go func() { <-s.done; conn.Close() }()
 	go s.globalRequests(conn, reqs)
 	for nch := range chans {

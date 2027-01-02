@@ -2,7 +2,7 @@ package hub
 
 import "time"
 
-const ProtocolVersion = 17
+const ProtocolVersion = 18
 
 const defaultIdleLock = 15 * time.Minute
 
