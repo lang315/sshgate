@@ -72,7 +72,7 @@ func TestEveryApprovalEndsTheSameWay(t *testing.T) {
 		{"denied", nil, broker.Denied, func(err error) bool { return errors.As(err, &denied) && denied.Reason == "no" }, "denied"},
 		{"another address", edit(func(s *config.Server) { s.Port++ }), broker.Allowed, func(err error) bool { return errors.Is(err, ErrServerChanged) }, "error"},
 		{"another host key", edit(func(s *config.Server) { s.HostKey = "SHA256:other" }), broker.Allowed, func(err error) bool { return errors.Is(err, ErrServerChanged) }, "error"},
-		{"hidden", edit(func(s *config.Server) { s.AIVisible = false }), broker.Allowed, func(err error) bool { return err != nil }, "error"},
+		{"hidden", edit(func(s *config.Server) { s.AIVisible = false }), broker.Allowed, func(err error) bool { return err != nil && strings.Contains(err.Error(), serverNotFound("fs").Error()) }, "error"},
 		{"locked", func(t *testing.T, fx filesFixture) { fx.h.Lock() }, broker.Allowed, func(err error) bool { return errors.Is(err, ErrLocked) }, "error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,7 +128,8 @@ func requestOutcomes(t *testing.T, store string) (out []string) {
 	return out
 }
 
-// A secret saved while the request waited is masked in its audit record too.
+// A secret saved while the request waited is masked in the record of the run
+// it allowed, and the idle lock is free again once the run ends.
 func TestApprovalAuditMasksASecretSavedMeanwhile(t *testing.T) {
 	const late = "late-secret-42"
 	for _, kind := range []string{"exec", "upload", "secrets", "ports"} {
@@ -160,6 +161,11 @@ func TestApprovalAuditMasksASecretSavedMeanwhile(t *testing.T) {
 		if raw, _ := readAudit(t, fx.store); strings.Contains(raw, late) {
 			t.Errorf("%s: the audit log holds the secret", kind)
 		}
+		fx.h.mu.Lock()
+		if fx.h.running != 0 {
+			t.Errorf("%s: still holds the idle lock off after the run", kind)
+		}
+		fx.h.mu.Unlock()
 	}
 }
 
@@ -187,5 +193,29 @@ func TestApproveRunsNothingOnSendToTabUnlessAsked(t *testing.T) {
 		if want := map[bool]string{false: "error", true: "sent_to_tab"}[tab]; err == nil || errors.Is(err, errSentToTab) != tab || audited != want {
 			t.Errorf("tab %v: err %v, audited %q", tab, err, audited)
 		}
+	}
+}
+
+// The human may type a stored secret into the reason for a denial.
+func TestApproveMasksTheDenyReason(t *testing.T) {
+	h, _ := newHub(t, &fakeExec{})
+	dc, err := h.resolveForAI("vis")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc.Password = "stored-pw-77"
+	audited := ""
+	c := make(chan error, 1)
+	go func() {
+		_, err := h.approve(context.Background(), ask{req: broker.Request{Server: "vis", Command: "ls"}, dc: dc,
+			audit: func(_, reason string, _ int64) { audited = reason }})
+		c <- err
+	}()
+	waitPending(t, h.Broker(), 1)
+	if err := h.Broker().Decide(h.Broker().Pending()[0].ID, broker.Decision{Outcome: broker.Denied, Reason: "not with stored-pw-77"}); err != nil {
+		t.Fatal(err)
+	}
+	if <-c; audited == "" || strings.Contains(audited, "stored-pw-77") {
+		t.Errorf("audited %q", audited)
 	}
 }

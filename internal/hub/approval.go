@@ -44,7 +44,9 @@ var errSentToTab = errors.New("sent to tab")
 // approve waits for a human to decide a. Only Allow returns an approval, and
 // only when the call still wants it and the server is still AI-visible,
 // unlocked, and at the address and pin the card showed: state can change
-// during the wait. Anything else is audited and returned as what the AI sees.
+// during the wait. Any other decision is audited and returned as what the AI
+// sees. A request the broker never queued, or that was withdrawn while it
+// waited, is only returned: nobody decided it.
 func (h *Hub) approve(ctx context.Context, a ask) (*approval, error) {
 	red := redactorFor(a.dc)
 	submitted := time.Now()
