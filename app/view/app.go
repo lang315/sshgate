@@ -49,6 +49,7 @@ type App struct {
 	screen                                  model.Screen
 	servers                                 []hubapi.Server
 	lockHosts                               []string
+	lockAsked                               bool // the lock screen waits for status to say whether auto-allow still runs
 	dropped                                 map[string]bool
 	lockReason, unlockErr, createErr, alert string
 
@@ -224,7 +225,7 @@ func (a *App) refresh() {
 		if rgen < a.refreshApplied {
 			return // the hub serves calls concurrently: an older reply may land last
 		}
-		a.refreshApplied = rgen
+		a.refreshApplied, a.lockAsked = rgen, false
 		if err != nil {
 			a.status, a.lockHosts = nil, []string{}
 		} else {
@@ -236,8 +237,9 @@ func (a *App) refresh() {
 }
 
 // setScreen shows the screen the hub's state asks for. What ends with the
-// ready screen (a lock, a hub stop) ends here and nowhere else: lists,
-// dialogs and the secrets typed in them, sends and confirms that wait.
+// ready screen (a lock, a hub that does not answer) ends here: lists, dialogs
+// and the secrets typed in them, sends and confirms that wait. HubState drops
+// more, for a hub that stopped.
 // Terminals, tunnels and Files tabs stay.
 func (a *App) setScreen() {
 	next := model.ScreenFor(a.hubState, a.status)
@@ -253,7 +255,6 @@ func (a *App) setScreen() {
 		a.inboundReset()
 	}
 	if next == model.ScreenLocked {
-		a.failSends("vault locked") // nothing is pasted behind the lock screen
 		a.loadTouch()
 	}
 	switch next {
@@ -271,6 +272,7 @@ func (a *App) setScreen() {
 		a.reloadTunnels()
 	default:
 		a.servers, a.ranLocked = nil, nil
+		a.failSends("vault locked") // nothing is pasted behind this screen; a hub stop dropped them already
 		a.dropDialogs()
 		a.dropConfirms()
 	}
@@ -321,7 +323,7 @@ func (a *App) Note(method string, params json.RawMessage) {
 		if a.status != nil { // lock now: the status reply may take callTimeout
 			s := *a.status
 			s.Locked = true
-			a.status = &s
+			a.status, a.lockAsked = &s, true
 			a.setScreen()
 		}
 		a.refresh()

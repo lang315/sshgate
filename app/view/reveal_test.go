@@ -148,8 +148,8 @@ func TestEditorNoShowWithoutSaved(t *testing.T) {
 	}
 }
 
-// The value goes at the locked note itself, before the status reply that
-// drops the editor: a slow hub must not leave it on screen.
+// The value goes at the locked note itself: a hub slow to answer status must
+// not leave it on screen.
 func TestEditorRevealDropsAtTheLockedNote(t *testing.T) {
 	a, tt, d, _ := revealBox(t, nil)
 	clickT(t, tt, "Show Password")

@@ -526,6 +526,10 @@ func TestLockedNoteLocksBeforeTheStatusReply(t *testing.T) {
 		}
 	}
 	check("before the reply")
+	// The note does not say whether auto-allow still runs, so neither does the screen.
+	if !tt.HasText("Open terminals stay connected while locked.") || tt.HasText("AI requests are refused") {
+		t.Fatal(tt.Texts())
+	}
 	d.resetCalls()
 	releaseOld()
 	tt.flush()
@@ -536,6 +540,9 @@ func TestLockedNoteLocksBeforeTheStatusReply(t *testing.T) {
 	releaseNew()
 	tt.flush()
 	check("after the reply")
+	if !tt.HasText("Open terminals stay connected while locked. AI requests are refused until you unlock.") {
+		t.Fatal(tt.Texts())
+	}
 }
 
 func TestHubRestartResetsState(t *testing.T) {

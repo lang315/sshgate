@@ -240,7 +240,14 @@ func TestALockLeavesNothingForUndoToRestore(t *testing.T) {
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("x") // pasted over: the value is now one Undo step back
 	tt.Frame()
-	lockThenUnlock(t, a, tt, d)
+	// Both in one Update: the lock screen is never drawn, as in a hidden
+	// window, so only the new form's own key keeps the history away.
+	a.Update(func() {
+		a.Note("locked", []byte(`{"reason":"manual"}`))
+		a.status.Locked = false
+		a.setScreen()
+	})
+	tt.flush()
 	if err := tt.Click("A_KEY for box"); err != nil {
 		t.Fatal(err)
 	}

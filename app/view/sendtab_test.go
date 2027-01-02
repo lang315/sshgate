@@ -110,6 +110,9 @@ func TestSendToTabFailsWhenItsTabCloses(t *testing.T) {
 // attempt's tab closed gets its own full wait; the first attempt's timer,
 // still running, must not end it.
 func TestSendToTabRetryOutlivesTheFirstTimer(t *testing.T) {
+	var fire []func()
+	sendTimer = func(_ time.Duration, f func()) *time.Timer { fire = append(fire, f); return nil }
+	t.Cleanup(func() { sendTimer = time.AfterFunc })
 	a, tt, _, _, _ := sendApp(t)
 	gate := make(chan struct{})
 	t.Cleanup(func() { close(gate) })
@@ -118,7 +121,6 @@ func TestSendToTabRetryOutlivesTheFirstTimer(t *testing.T) {
 		return nil, ctx.Err()
 	}
 	click(t, tt, "Send to tab")
-	first := a.sends[0]
 	click(t, tt, "Close tab")
 	if !tt.HasText("terminal closed") {
 		t.Fatal(tt.Texts())
@@ -127,16 +129,14 @@ func TestSendToTabRetryOutlivesTheFirstTimer(t *testing.T) {
 	// 500 ms on the test's clock.
 	a.Update(func() { a.sendToTab(a.items[0].Request) })
 	tt.flush()
-	retry := a.sends[0]
-	// What each attempt's timer does when it fires.
-	a.Update(func() { a.endSend(first.req, first.seq, "the first timer") })
+	fire[0]()
 	tt.flush()
 	if len(a.sends) != 1 || !a.itemBusy["r1"] {
 		t.Fatal("the first attempt's timer ended the retry")
 	}
-	a.Update(func() { a.endSend(retry.req, retry.seq, "the retry's timer") })
+	fire[1]()
 	tt.flush()
-	if len(a.sends) != 0 || !tt.HasText("the retry's timer") {
+	if len(a.sends) != 0 || !tt.HasText("terminal did not become ready") {
 		t.Fatal("the retry outlived its own timer")
 	}
 }
