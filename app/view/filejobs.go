@@ -349,7 +349,7 @@ func raisedList(c *ui.Context, names func()) {
 // unless a name dialog is open (it waits its turn): the conflict dialog for
 // an upload or download, the delete dialog for a delete. The decisive
 // buttons are mouse-only and wait AllowDelay after the dialog shows a new
-// job; Cancel has the keyboard, Enter and Esc cancel.
+// job, or the same one again; Cancel has the keyboard, Enter and Esc cancel.
 func (a *App) buildFileConfirm(c *ui.Context, v *filesTab) {
 	var j *fileJob
 	for _, x := range v.jobs {
