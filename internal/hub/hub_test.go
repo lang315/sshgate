@@ -63,13 +63,28 @@ func testVault(t *testing.T) (*config.KDF, []byte) {
 	return &k, testMK
 }
 
+// watchNotes opens h's note queue as a UI door does and calls f for each note.
+func watchNotes(h *Hub, f func(method string, params any)) (release func()) {
+	n, release := h.openNotes()
+	go n.run(f)
+	return release
+}
+
+// watchAuto is watchNotes for the auto-allow notes.
+func watchAuto(h *Hub, f func(method string, params any)) (release func()) {
+	return watchNotes(h, func(method string, params any) {
+		if strings.HasPrefix(method, "autoAllow.") {
+			f(method, params)
+		}
+	})
+}
+
 // unlockForTest installs testMK without a second Argon2 run.
 func unlockForTest(h *Hub) {
 	h.mu.Lock()
 	h.deps.MasterKey = bytes.Clone(testMK)
 	h.autoKey, h.sweptFile, h.softLockedAt = nil, nil, time.Time{}
-	h.lockGen.Add(1)
-	h.unlocked.Store(true)
+	h.setUnlockedLocked()
 	h.mu.Unlock()
 }
 

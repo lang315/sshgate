@@ -102,11 +102,6 @@ func (h *Hub) autoEligibleLocked(name string) (config.Server, sshx.DialConfig, e
 // seam.
 var errAutoAllowRace = errors.New("server changed; try again")
 
-// endedNote is a grant-end notification armLocked couldn't send itself
-// (notifyAuto takes h.mu, which the caller still holds): the caller sends it
-// after unlocking.
-type endedNote struct{ name, reason string }
-
 // armLocked turns name's auto-allow on (a timed mode, or forever); h.mu must
 // be held and mode must not be "off" (SetAutoAllow handles that itself).
 // forever on a server whose vault flag is already set and paused (no live
@@ -122,25 +117,24 @@ type endedNote struct{ name, reason string }
 // here is followed by another reload and a fresh eligibility check before a
 // grant is armed, so such an outside change is caught against the reloaded
 // state instead of arming on stale data.
-func (h *Hub) armLocked(name, mode string) ([]endedNote, error) {
+func (h *Hub) armLocked(name, mode string) error {
 	d, timed := autoModes[mode]
 	if !timed && mode != "forever" {
-		return nil, fmt.Errorf("unknown auto-allow mode %q", mode)
+		return fmt.Errorf("unknown auto-allow mode %q", mode)
 	}
 
 	s, dc, err := h.autoEligibleLocked(name)
 	if err != nil {
 		if errors.Is(err, errAutoResolve) {
-			return nil, ErrConnFailed
+			return ErrConnFailed
 		}
-		return nil, err
+		return err
 	}
 	resume := !timed && s.AutoAllow && h.grants[name] == nil
 	if !timed && s.AutoAllow && h.grants[name] != nil {
-		return nil, nil // already armed forever: nothing changed, nothing to audit
+		return nil // already armed forever: nothing changed, nothing to audit
 	}
 
-	var notes []endedNote
 	if timed == s.AutoAllow { // timed over forever clears the flag; a new forever sets it
 		written, err := h.writeVaultLocked(func(f *config.File, _ []byte) error {
 			for i := range f.Servers {
@@ -152,7 +146,7 @@ func (h *Hub) armLocked(name, mode string) ([]endedNote, error) {
 			return serverNotFound(name)
 		})
 		if !written {
-			return nil, err
+			return err
 		}
 		// The write stands from here on; every remaining failure must audit
 		// the flag change it leaves behind instead of arming a grant.
@@ -171,13 +165,12 @@ func (h *Hub) armLocked(name, mode string) ([]endedNote, error) {
 			// anything now that the clear stands but the reload couldn't
 			// confirm the result — end it too, instead of leaving it armed
 			// with the flag now false. auditFlagChange already wrote this
-			// off's audit line, so end the grant directly (not via
-			// grantEnded, which would write a second one) and note it for
-			// the caller to notify once h.mu is released.
+			// off's audit line, so only tell the app (grantEnded would
+			// write a second one).
 			if timed && h.endGrantLocked(name) {
-				notes = append(notes, endedNote{name, "turned off"})
+				h.notifyGrantEnded(name, "turned off")
 			}
-			return notes, err
+			return err
 		}
 		// The file may have changed on disk beyond our own write (the same
 		// concurrent write landing between it and this reload instead of
@@ -189,15 +182,15 @@ func (h *Hub) armLocked(name, mode string) ([]endedNote, error) {
 		case err != nil:
 			auditFlagChange()
 			if timed && h.endGrantLocked(name) {
-				notes = append(notes, endedNote{name, "turned off"})
+				h.notifyGrantEnded(name, "turned off")
 			}
 			if errors.Is(err, errAutoResolve) {
-				return notes, ErrConnFailed
+				return ErrConnFailed
 			}
-			return notes, err
+			return err
 		case !timed && !s.AutoAllow:
 			auditFlagChange()
-			return notes, errAutoAllowRace
+			return errAutoAllowRace
 		}
 	}
 
@@ -220,7 +213,7 @@ func (h *Hub) armLocked(name, mode string) ([]endedNote, error) {
 		r.Forever = true
 	}
 	h.auditConfig(r)
-	return notes, nil
+	return nil
 }
 
 // SetAutoAllow turns name's auto-allow on (a timed mode, or forever) or off.
@@ -234,16 +227,11 @@ func (h *Hub) SetAutoAllow(name, mode string) error {
 		return h.autoAllowOff(name, "turned off")
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if err := h.reloadLocked(); err != nil {
-		h.mu.Unlock()
 		return err
 	}
-	notes, err := h.armLocked(name, mode)
-	h.mu.Unlock()
-	for _, n := range notes {
-		h.notifyGrantEnded(n.name, n.reason)
-	}
-	return err
+	return h.armLocked(name, mode)
 }
 
 // autoAllowOff ends name's grant and clears its flag, all in one h.mu
@@ -263,10 +251,10 @@ func (h *Hub) SetAutoAllow(name, mode string) error {
 // grant, and the flag was already false, or the write itself failed).
 func (h *Hub) autoAllowOff(name, reason string) error {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	// Under soft lock the one stop is lock {stopAuto: true}, which ends every
 	// grant and zeroes the key. Ending a single grant here could not clear its vault flag.
 	if h.autoKey != nil {
-		h.mu.Unlock()
 		return ErrLocked
 	}
 	err := h.reloadLocked() // best-effort; a failure doesn't stop the off below
@@ -287,21 +275,14 @@ func (h *Hub) autoAllowOff(name, reason string) error {
 			return serverNotFound(name)
 		})
 	}
-	had := h.endGrantLocked(name)
-	ended := had || wrote
-	if ended {
-		h.auditGrantEnded(name, reason)
-	}
-	h.mu.Unlock()
-
-	if ended {
-		h.notifyGrantEnded(name, reason)
+	if h.endGrantLocked(name) || wrote {
+		h.grantEnded(name, reason)
 	}
 	return err
 }
 
 // endGrantLocked drops name's grant and cancels its runs; h.mu is held. The
-// caller calls grantEnded after unlocking when it returns true.
+// caller calls grantEnded when it returns true.
 func (h *Hub) endGrantLocked(name string) bool {
 	g := h.grants[name]
 	if g == nil {
@@ -315,60 +296,24 @@ func (h *Hub) endGrantLocked(name string) bool {
 	return true
 }
 
-// endAllGrantsLocked drops every grant (a lock); h.mu is held.
-func (h *Hub) endAllGrantsLocked() []string {
-	var names []string
-	for name := range h.grants {
+// endAllGrantsLocked drops every grant; h.mu is held.
+func (h *Hub) endAllGrantsLocked(reason string) {
+	for _, name := range h.grantNamesLocked() {
 		h.endGrantLocked(name)
-		names = append(names, name)
+		h.grantEnded(name, reason)
 	}
-	return names
 }
 
-// auditGrantEnded writes name's grant-end audit record; auditConfig never
-// takes h.mu, so this half may run with it held (hosts.go's SaveServer et
-// al. do, to keep the audit truthfully ordered before anything else can
-// re-arm the grant).
-func (h *Hub) auditGrantEnded(name, reason string) {
-	h.auditConfig(broker.ConfigRecord{Action: "autoAllowOff", Server: name, Reason: reason})
-}
-
-// notifyGrantEnded tells the app a grant ended; notifyAuto takes h.mu, so
-// this half must run without it held.
-func (h *Hub) notifyGrantEnded(name, reason string) {
-	h.notifyAuto("autoAllow.off", map[string]string{"server": name, "reason": reason})
-}
-
-// grantEnded audits, then tells the app; h.mu is not held.
+// grantEnded audits that name's grant ended, then tells the app. The caller
+// still holds h.mu, so nothing can re-arm the grant before both are in order.
 func (h *Hub) grantEnded(name, reason string) {
-	h.auditGrantEnded(name, reason)
+	h.auditConfig(broker.ConfigRecord{Action: "autoAllowOff", Server: name, Reason: reason})
 	h.notifyGrantEnded(name, reason)
 }
 
-func (h *Hub) notifyAuto(method string, params any) {
-	h.mu.Lock()
-	sink := h.autoSink
-	h.mu.Unlock()
-	if sink != nil {
-		sink(method, params)
-	}
-}
-
-// setAutoSink installs f for auto-allow notifications; release works like
-// setEventSink's.
-func (h *Hub) setAutoSink(f func(method string, params any)) (release func()) {
-	h.mu.Lock()
-	h.autoSink = f
-	h.autoSinkGen++
-	gen := h.autoSinkGen
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		if h.autoSinkGen == gen {
-			h.autoSink = nil
-		}
-		h.mu.Unlock()
-	}
+// notifyGrantEnded is grantEnded without the audit record.
+func (h *Hub) notifyGrantEnded(name, reason string) {
+	h.note("autoAllow.off", map[string]string{"server": name, "reason": reason})
 }
 
 type autoRun struct {
@@ -410,15 +355,11 @@ func (h *Hub) autoStart(ctx context.Context, name string, sudo bool) (*autoRun, 
 	// a hard lock has ended or is ending every grant itself, so this call must
 	// not race that with its own end.
 	if err := h.checkGrantLocked(name); err != nil {
-		endedByLock := errors.Is(err, ErrLocked)
-		if !endedByLock {
+		if !errors.Is(err, ErrLocked) {
 			h.endGrantLocked(name)
-			h.auditGrantEnded(name, "server changed")
+			h.grantEnded(name, "server changed")
 		}
 		h.mu.Unlock()
-		if !endedByLock {
-			h.notifyGrantEnded(name, "server changed")
-		}
 		return nil, skipNone
 	}
 	reason := ""
@@ -435,9 +376,8 @@ func (h *Hub) autoStart(ctx context.Context, name string, sudo bool) (*autoRun, 
 	}
 	if reason != "" {
 		h.endGrantLocked(name)
-		h.auditGrantEnded(name, reason)
+		h.grantEnded(name, reason)
 		h.mu.Unlock()
-		h.notifyGrantEnded(name, reason)
 		return nil, skipNone
 	}
 	if sudo && !s.AutoAllowSudo { // sudo-exec needs its own opt-in; the grant stays
@@ -499,7 +439,7 @@ func (h *Hub) autoExec(ar *autoRun, dc sshx.DialConfig, r ExecRequest, cmd strin
 // lock is counted instead, for the unlock reply. The state is read once,
 // under h.mu, so a run cancelled by a stop (a hard lock), a failed run, or one
 // that finishes with no soft lock is never counted as "ran while locked".
-// The door's sink also drops autoAllow.ran while locked; the audit log has
+// The queue also drops autoAllow.ran while locked; the audit log has
 // every run.
 func (h *Hub) reportAuto(server string, ran map[string]any, err error) {
 	h.mu.Lock()
@@ -509,7 +449,7 @@ func (h *Hub) reportAuto(server string, ran map[string]any, err error) {
 	}
 	h.mu.Unlock()
 	if unlocked {
-		h.notifyAuto("autoAllow.ran", ran)
+		h.note("autoAllow.ran", ran)
 	}
 }
 
@@ -536,9 +476,9 @@ func cutBytes(s string, n int) (string, int) {
 // autoStart re-resolves on every run anyway. The idle loop calls it every
 // tick; Exec also checks the deadline exactly.
 func (h *Hub) sweepGrants(now time.Time) {
-	type end struct{ name, reason string }
 	failed := false
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	soft := h.autoKey != nil
 	stale := false
 	if soft {
@@ -554,7 +494,6 @@ func (h *Hub) sweepGrants(now time.Time) {
 		stale = h.deps.File != h.sweptFile
 		h.sweptFile = h.deps.File
 	}
-	var ended []end
 	for name, g := range h.grants {
 		reason := ""
 		switch {
@@ -565,13 +504,8 @@ func (h *Hub) sweepGrants(now time.Time) {
 		}
 		if reason != "" {
 			h.endGrantLocked(name)
-			h.auditGrantEnded(name, reason)
-			ended = append(ended, end{name, reason})
+			h.grantEnded(name, reason)
 		}
-	}
-	h.mu.Unlock()
-	for _, e := range ended {
-		h.notifyGrantEnded(e.name, e.reason)
 	}
 }
 

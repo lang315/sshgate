@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"sync"
 	"time"
 
 	"github.com/lang315/sshgate/internal/broker"
@@ -83,81 +82,26 @@ var uiDoorMethods func([]string)
 // pushed as notifications for the lifetime of the call.
 func ServeUIDoor(ctx context.Context, h *Hub, r io.Reader, w io.Writer) error {
 	s := rpc.NewServer()
+	// Every note but the files and tunnels ones goes through one queue, so the
+	// app hears of changes in the order they happened; see notes.go.
+	notes, closeNotes := h.openNotes()
+	defer closeNotes()
+	go notes.run(func(method string, params any) { _ = s.Notify(method, params) })
 	release := h.setEventSink(func(e broker.Event) {
 		switch e.Kind {
 		case "pending":
-			s.Notify("pending", map[string]any{"request": e.Request})
+			notes.add("pending", map[string]any{"request": e.Request})
 		case "decided":
-			s.Notify("decided", map[string]any{"request": e.Request, "decision": e.Decision})
+			notes.add("decided", map[string]any{"request": e.Request, "decision": e.Decision})
 		}
 	})
 	defer release()
-	// sendMu orders audit.appended and autoAllow.ran against locked: the
-	// drain and the auto sink check h.unlocked and notify under it, the lock
-	// sink notifies under it. h.unlocked is false before the sink runs (the
-	// key may stay, under a soft lock), so a record sent under sendMu with
-	// unlocked true precedes locked, and one checked after the lock is
-	// dropped. The lock sink also drops a note whose generation is not the
-	// hub's current one: a lock note may be sent from a goroutine of its own,
-	// so without that check one for a state the hub has since left could land
-	// after a later lock note or after an unlock. None of them runs under h.mu.
-	var sendMu sync.Mutex
-	releaseLock := h.setLockSink(func(reason string, gen uint64) {
-		sendMu.Lock()
-		defer sendMu.Unlock()
-		if gen != h.lockGen.Load() {
-			return
-		}
-		s.Notify("locked", map[string]any{"reason": reason})
-	})
-	defer releaseLock()
-	// autoAllow.ran carries the command, so it follows audit.appended's rule:
-	// sent under sendMu, and only while the UI may be served.
-	releaseAuto := h.setAutoSink(func(method string, params any) {
-		sendMu.Lock()
-		defer sendMu.Unlock()
-		if method == "autoAllow.ran" && !h.unlocked.Load() {
-			return
-		}
-		s.Notify(method, params)
-	})
-	defer releaseAuto()
-	// audit.appended goes through a queue with one drain goroutine, so a
-	// writer holding h.mu never waits on the pipe (see auditAppended). The
-	// channel is never closed: a sender may still hold the sink after release.
-	type auditMsg struct {
-		seq  int
-		line json.RawMessage
-	}
-	auditQ := make(chan auditMsg, 256)
-	qctx, stopAudit := context.WithCancel(ctx)
-	defer stopAudit()
-	go func() {
-		for {
-			select {
-			case m := <-auditQ:
-				sendMu.Lock()
-				if h.unlocked.Load() { // a backlog must not go out after a lock
-					s.Notify("audit.appended", map[string]any{"seq": m.seq, "record": m.line})
-				}
-				sendMu.Unlock()
-			case <-qctx.Done():
-				return
-			}
-		}
-	}()
-	releaseAudit := h.setAuditSink(func(seq int, line json.RawMessage) {
-		select {
-		case auditQ <- auditMsg{seq, line}:
-		default: // 256 behind: drop; the renderer dedupes by seq and can Refresh
-		}
-	})
-	defer releaseAudit()
 	// req registers a request that counts as UI activity for the idle
 	// auto-lock. status does not: the desktop app polls it.
 	req := func(name string, fn rpc.Handler) {
 		s.HandleRequest(name, func(ctx context.Context, raw json.RawMessage) (any, error) {
 			h.touch()
+			defer notes.flush() // what this request caused goes out before its reply
 			return fn(ctx, raw)
 		})
 	}

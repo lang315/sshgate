@@ -27,14 +27,14 @@ type auditPage struct {
 	Path    string `json:"path"`
 }
 
-// waitAuditSink waits for a UI door to install its audit sink: ServeUIDoor
+// waitAuditSink waits for a UI door to open its note queue: ServeUIDoor
 // runs in a goroutine, and a record written before that is dropped.
 func waitAuditSink(t *testing.T, h *Hub) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for h.auditSink.Load() == nil {
+	for h.notes.Load() == nil {
 		if time.Now().After(deadline) {
-			t.Fatal("UI door never installed its audit sink")
+			t.Fatal("UI door never opened its note queue")
 		}
 		time.Sleep(time.Millisecond)
 	}
