@@ -32,6 +32,7 @@ type DialConfig struct {
 	SEKeyBlob                                    []byte // Auth "keychain": the Secure Enclave key's opaque blob; never logged or put in an error
 	PublicKey, KeyHelper                         string // Auth "keychain": the key's authorized_keys line, and the helper that signs with it
 	OnLearnHostKey                               func(fp string)
+	Epoch                                        uint64 // Registry.Epoch when these settings were read; not part of ConfigHash
 }
 
 // Manager owns one lazily dialed client. mu guards client, su, sftp and
@@ -51,6 +52,7 @@ type Manager struct {
 	// A dial holds mu, so Close cancels it instead of waiting for it.
 	cancelDial atomic.Pointer[context.CancelFunc]
 	closing    atomic.Int32
+	retired    atomic.Bool // the Registry dropped it: never dial again
 }
 
 type suShell struct {
@@ -76,6 +78,7 @@ func (m *Manager) currentConfig() DialConfig {
 }
 
 var (
+	ErrConfigChanged  = errors.New("the server's settings changed; try again")
 	ErrSEKeyWrongMac  = errors.New("this Secure Enclave key does not work on this Mac")
 	ErrSEKeyNoSE      = errors.New("this Mac has no Secure Enclave for the key")
 	ErrSEKeyNoHelper  = errors.New("Secure Enclave keys need the sshgate app on macOS")
@@ -153,6 +156,9 @@ func (m *Manager) authMethods(offered func()) ([]ssh.AuthMethod, *wrongMacSigner
 }
 
 func (m *Manager) ensure() error {
+	if m.retired.Load() {
+		return ErrConfigChanged
+	}
 	if m.client != nil {
 		return nil
 	}
@@ -174,6 +180,9 @@ func (m *Manager) ensure() error {
 	addr := net.JoinHostPort(m.cfg.Host, strconv.Itoa(m.cfg.Port))
 	client, err := m.dial(addr, cc)
 	if err != nil {
+		if m.retired.Load() {
+			return ErrConfigChanged
+		}
 		if seSigner != nil && seSigner.wrongMac.Load() {
 			return ErrSEKeyWrongMac
 		}
@@ -371,6 +380,13 @@ func nonce() string {
 	return "SSHMCP" + hex.EncodeToString(b)
 }
 
+// retire is Close for good: whoever still holds m gets ErrConfigChanged
+// instead of a connection the Registry no longer knows.
+func (m *Manager) retire() {
+	m.retired.Store(true)
+	m.Close()
+}
+
 func (m *Manager) Close() {
 	m.closing.Add(1)
 	defer m.closing.Add(-1)
@@ -429,7 +445,7 @@ func (m *Manager) Client() (*ssh.Client, error) {
 func (m *Manager) StartKeepalive(interval time.Duration, onDead func(reason string)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.kaStop != nil {
+	if m.kaStop != nil || m.retired.Load() {
 		return
 	}
 	stop := make(chan struct{})

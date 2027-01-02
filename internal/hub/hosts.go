@@ -174,6 +174,17 @@ func (h *Hub) denyPending(name string) {
 	}
 }
 
+// endServerWork ends everything on name after the user changed where or as
+// whom it connects, and denies its pending requests. The caller ran
+// reg.Supersede in the same h.mu section as the change, so work that read the
+// old settings but is not listed here yet cannot connect with them.
+func (h *Hub) endServerWork(name string) {
+	h.endServerTunnels(name, "server changed")
+	h.files.endServer(name, "server changed")
+	h.reg.CloseStale(name)
+	h.denyPending(name)
+}
+
 // dialChanged: every field but AIVisible, AutoAllow, the two opt-ins and
 // Tunnels feeds the dial config or the name the connection is registered
 // under.
@@ -225,6 +236,10 @@ func (h *Hub) SaveServerWithAutoAllow(original string, in config.ServerInput, mo
 	if name == "" {
 		name = in.Name
 	}
+	moved := dialChanged(before, after)
+	if moved {
+		h.reg.Supersede(name)
+	}
 	endedOld := h.endGrantLocked(name) || before.AutoAllow
 	if endedOld {
 		h.auditGrantEnded(name, "saved")
@@ -269,14 +284,14 @@ func (h *Hub) SaveServerWithAutoAllow(original string, in config.ServerInput, mo
 		h.notifyGrantEnded(n.name, n.reason)
 	}
 
-	if dialChanged(before, after) {
-		h.endServerTunnels(name, "server changed")
-		h.files.endServer(name, "server changed")
-		h.reg.Close(name)
-	} else if before.AIVisible && !after.AIVisible {
-		h.endStackTunnels(name, "server hidden from AI")
+	if moved {
+		h.endServerWork(name)
+	} else {
+		if before.AIVisible && !after.AIVisible {
+			h.endStackTunnels(name, "server hidden from AI")
+		}
+		h.denyPending(name)
 	}
-	h.denyPending(name)
 	h.auditConfig(broker.ConfigRecord{Action: "save", Server: after.Name, Changed: changes(before, after, in)})
 
 	switch {
@@ -310,6 +325,7 @@ func (h *Hub) DeleteServer(name string) error {
 		h.mu.Unlock()
 		return reloadErr
 	}
+	h.reg.Supersede(name)
 	had := h.endGrantLocked(name)
 	ended := had || hadFlag
 	if ended {
@@ -320,16 +336,13 @@ func (h *Hub) DeleteServer(name string) error {
 	if ended {
 		h.notifyGrantEnded(name, "deleted")
 	}
-	h.endServerTunnels(name, "server changed")
-	h.files.endServer(name, "server changed")
-	h.reg.Close(name)
-	h.denyPending(name)
+	h.endServerWork(name)
 	h.auditConfig(broker.ConfigRecord{Action: "delete", Server: name})
 	return reloadErr // the write itself succeeded
 }
 
-// ForgetHostKey clears a server's pin and closes its connection, so the next
-// open asks the user again. An unpinned server is a no-op success. Same
+// ForgetHostKey clears a server's pin and ends its work, so the next open asks
+// the user again. An unpinned server is a no-op success. Same
 // one-h.mu-section pattern as SaveServer.
 func (h *Hub) ForgetHostKey(name string) error {
 	h.mu.Lock()
@@ -351,6 +364,7 @@ func (h *Hub) ForgetHostKey(name string) error {
 		h.mu.Unlock()
 		return reloadErr
 	}
+	h.reg.Supersede(name)
 	had := h.endGrantLocked(name)
 	ended := had || hadFlag
 	if ended {
@@ -361,9 +375,7 @@ func (h *Hub) ForgetHostKey(name string) error {
 	if ended {
 		h.notifyGrantEnded(name, "server changed")
 	}
-	h.endServerTunnels(name, "server changed")
-	h.files.endServer(name, "server changed")
-	h.reg.Close(name)
+	h.endServerWork(name)
 	h.auditConfig(broker.ConfigRecord{Action: "forgetHostKey", Server: name, OldFingerprint: old})
 	return reloadErr // the write itself succeeded
 }
@@ -377,6 +389,9 @@ var recordHostKey = config.RecordHostKey
 func (h *Hub) recordTrust(name string, dc sshx.DialConfig) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if dc.Epoch != h.reg.Epoch(name) {
+		return sshx.ErrConfigChanged
+	}
 	key, err := h.writeKeyLocked()
 	if err != nil {
 		return err
