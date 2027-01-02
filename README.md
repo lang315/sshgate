@@ -81,6 +81,7 @@ Keep the app running while the AI works (closing the window leaves it running in
   - **Deny** is the default: Enter in the reason field denies, and the reason goes back to the AI.
   - **Allow** and **Send to tab** need a mouse click and stay disabled for 500 ms after anything in the list changes or scrolls, so nothing is clickable the instant it moves under your cursor.
   - **Send to tab** pastes the command into your own terminal for that server instead of running it.
+  - A **SECRETS** request (`request-secrets`) has one password field per key and two buttons, **Deny** and **Write**. **Write** is mouse-only under the same delay and needs every field filled. The card marks a value that will be written in single quotes.
   - Sudo requests have a red edge. Non-ASCII characters in a command are highlighted with their code points (`U+0456`), so a look-alike `gіthub.com` stands out.
   - From a terminal, `Cmd+Shift+A` jumps to the oldest request's reason field; `Esc` returns to the terminal.
   - Below the requests, **Auto-allowed** lists the last 50 commands that ran on auto-allow: server, a **SUDO** tag for sudo-exec, exit status, time, the full command, a `stdin N B` tag when the command had stdin, and the AI's description. **Stop all auto-allow** ends every grant.
@@ -156,6 +157,7 @@ The app keeps your master password in `~/Library/Application Support/sshgate/tou
 |---|---|---|
 | `list-servers` | none | Servers visible to AI, one per line as `- name (host)`, host being the IP or hostname, so an agent that knows only an IP can find the name; `[locked: unlock the app]` while the vault is locked, except hosts on auto-allow while the app is locked. No approval needed. |
 | `exec` | `server` (required, a name from `list-servers`), `command`, `description` (optional, at most 500 bytes), `stdin` (optional, at most 256 KiB), `timeoutSec` (1–3600, default 60) | Waits for your decision for up to 5 minutes, then fails as expired. Runs at once on a host with an auto-allow grant. |
+| `request-secrets` | `server`, `path` (absolute), `keys` (1 to 20 names), `description` (optional); bridge only | You type the values into the app and the hub writes them into the file; the AI gets back only the key names. Waits up to 15 minutes; auto-allow never answers it. |
 | `sudo-exec` | same as `exec`, without `stdin` | Runs `sudo -S` with the saved sudo password, or `sudo -n` if none is saved. Always waits for you, unless the host has a grant and **Also auto-allow sudo-exec** is ticked. |
 
 `stdin` lets an agent edit a project on the host: it writes a file with `cat > path` and the content as `stdin`, or edits one with `git apply` and a unified diff as `stdin`. You see the full stdin in the request before you allow it, and the audit log keeps it. Send to tab is not available for a command with stdin. After an update, restart the app before an agent uses stdin: an app still running the older hub refuses it. Not available on a host with a su password, or with `sudo-exec`. Stdin may hold newlines, tabs, carriage returns and the joiners and byte-order mark of ordinary text (ZWNJ, ZWJ, BOM); other control and invisible formatting characters are refused. Stdin containing `[REDACTED:` is refused (it is masked output, and writing it back would corrupt the file), so an agent cannot write or patch text that contains that marker.
@@ -163,6 +165,13 @@ The app keeps your master password in `~/Library/Application Support/sshgate/tou
 On connecting, the bridge also sends a short usage guide (MCP `instructions`): which tool to pick, how approval works, and what to do after a denial. It is advice to the AI, not a control; the hub decides every request as before.
 
 Through the bridge the AI also gets `upload` and `download` (not in `--host` mode). They copy files and folders, binary ones included, between the folder the MCP client started the bridge in (the project folder; local paths are relative to it and the hub refuses any that leave it; it also refuses a project folder that is your home folder or contains it) and an existing absolute folder on a saved server. Arguments: `server`, `local` and `remote` (1 to 100 sources and one destination folder), `overwrite` (default false: existing files are skipped), `description`, `timeoutSec` (1–3600, default 600). Each call waits for your decision like `exec`, and runs at once on a host with an auto-allow grant (audited `approval: "auto"`); Send to tab is not available. Not available on a host with a su password. A downloaded file holding a recognised secret (the kinds above, or a saved secret of that server) is not saved and is listed as refused with its kinds. Downloaded files are written without execute bits.
+
+`request-secrets` puts API keys and passwords into a `.env`-style file (`KEY=value` lines) without them passing through the chat:
+
+- A key already in the file has its line replaced where it stands, keeping leading blanks and `export ` (`KEY = value` counts, and becomes `KEY=value`; anything else on that line, such as a comment, goes). Other keys go at the end. The file keeps its owner, mode and inode. A missing file is created with mode 0600; its folder must exist.
+- A value made only of letters, digits and `_-./:@%+=,` is written as typed, any other in single quotes. A value holding a single quote, a line break or a control character cannot be written, and one is at most 8 KiB. Spaces around what you type are trimmed. `docker run --env-file` keeps the quotes as part of the value, and Docker Compose reads a quoted value ending in `\` as unclosed.
+- Refused: a key set twice, a key whose current value opens a quote that does not close on its line, a key that appears inside another key's multiline quoted value, a quote that never closes, a symlink, a file over 32 KiB or holding a NUL byte, a server with a su password, and a file the login user cannot write (no sudo). No JSON, YAML or multi-line (PEM) secrets, and no removing keys.
+- The values are not saved in the vault, the audit log or anywhere else by sshgate. This keeps them out of the chat; it does not stop an agent that can run commands on the host from reading the file later, and a running app needs a restart to see them.
 
 `run-ci` (bridge only) runs your project's CI command on one saved server and reports `CI passed` or `CI failed` with the output. Put `.sshgate-ci.json` in the project folder, one entry per server:
 
@@ -184,7 +193,7 @@ Through the bridge the AI also gets `upload` and `download` (not in `--host` mod
 - Values that look like secrets are replaced by `[REDACTED:<kind>]`, where the kind is `private_key`, `password`, `secret`, `auth_header`, `url_password` or `token`; a key and its separator stay (`DB_PASSWORD=[REDACTED:password]`). The result then ends with one line such as `note: sshgate redacted 3 values (private_key ×1, password ×2); the values are withheld from AI clients`. Saved secrets show as `***` and are not counted. The same applies in standalone `--host` mode.
 - The `description` is shown to you and written to the audit log. It is never executed.
 
-**Client timeouts.** Claude Code does not give up before the 5-minute approval window: its hard per-call limit (`MCP_TOOL_TIMEOUT`) defaults to about 28 hours, and its idle limit for stdio servers is 30 minutes. Other clients may use shorter timeouts; raise them above 5 minutes if calls fail while a request is still waiting.
+**Client timeouts.** Claude Code does not give up before the approval window (5 minutes, 15 for `request-secrets`): its hard per-call limit (`MCP_TOOL_TIMEOUT`) defaults to about 28 hours, and its idle limit for stdio servers is 30 minutes. Other clients may use shorter timeouts; raise them above the window if calls fail while a request is still waiting.
 
 ## Approving without the app: `hub --cli`
 
@@ -198,7 +207,7 @@ On Windows, Linux, or a machine without a display, build the binary, put it on y
 
 Register the bridge there with `claude mcp add --transport stdio sshgate -- sshgate`.
 
-`hub --cli` cannot create a vault or edit hosts. Create and fill the vault in the desktop app on a Mac, then copy `servers.json` to the headless one: the file is portable and opens with the same master password (hosts that use a key file need it at the same path).
+`hub --cli` cannot create a vault or edit hosts, and can only deny a `request-secrets` call: the values are typed in the app. Create and fill the vault in the desktop app on a Mac, then copy `servers.json` to the headless one: the file is portable and opens with the same master password (hosts that use a key file need it at the same path).
 
 `sshgate hub` also accepts `--store=<path>` (a vault other than the default), `--sshConfig=<path>` (the SSH config to import from), and `--idleLock=<duration>` (a Go duration of at least `1s`, replacing the 15-minute default). It refuses `--insecureIgnoreHostKey`.
 

@@ -422,3 +422,18 @@ func TestInboundErrors(t *testing.T) {
 		t.Error("add errors")
 	}
 }
+
+func TestAuditRowViewSecrets(t *testing.T) {
+	main := func(outcome string) string {
+		return AuditRowView(rec(t, `{"kind":"file","server":"box","action":"secrets","keys":["A_KEY","B_KEY"],"remote":["/srv/shop/.env"],"outcome":"`+outcome+`"}`), auditNow).Main
+	}
+	if m := main("allowed"); m != "wrote A_KEY, B_KEY to /srv/shop/.env" {
+		t.Fatal(m)
+	}
+	// Nothing was written, so the row must not say it was.
+	for _, o := range []string{"denied", "expired", "error", "approved_but_cancelled", "cancelled_running"} {
+		if m := main(o); m != "write A_KEY, B_KEY to /srv/shop/.env" {
+			t.Fatal(o, m)
+		}
+	}
+}

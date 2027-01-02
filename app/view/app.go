@@ -55,6 +55,7 @@ type App struct {
 	decidedSince map[string]bool
 	pendingSince map[string]bool
 	seedGen      int
+	secretSeq    int // numbers the secretForms made
 	seedErr      string
 	aiOpen       bool
 	aiFaded      bool // the AI column has built once since it opened
@@ -117,6 +118,7 @@ type dialogs struct {
 	newDev   *newDeviceState
 	devDel   *deviceDelState
 	settings *settingsState
+	secrets  map[string]*secretForm // by request id: the values typed into secrets cards
 }
 
 // callTimeout matches Electron's hubProcess.ts: a hung but running hub
@@ -325,6 +327,7 @@ func (a *App) Note(method string, params json.RawMessage) {
 	case hubapi.LockedEvent:
 		a.lockReason = model.LockKind(e.Reason, a.lockReason)
 		a.auditLocked()
+		a.secrets = nil             // at the note, as endReveal below
 		a.failSends("vault locked") // nothing is pasted behind the lock screen
 		a.servers = model.DropOnLock(a.servers)
 		a.endReveal() // at the note, not at the status reply that drops the editor
@@ -439,12 +442,18 @@ func (a *App) createVault(pw string) {
 }
 
 func (a *App) decide(id, outcome, reason string) {
+	a.answer(id, func(h *hubapi.Client) error { return h.Decide(context.Background(), id, outcome, reason) })
+}
+
+// answer sends one request's decision, one at a time; the card shows a
+// refusal and keeps what was typed.
+func (a *App) answer(id string, send func(*hubapi.Client) error) {
 	if a.itemBusy[id] {
 		return
 	}
 	a.itemBusy[id], a.itemErr[id] = true, ""
 	go func() {
-		err := a.hub().Decide(context.Background(), id, outcome, reason)
+		err := send(a.hub())
 		a.Update(func() {
 			delete(a.itemBusy, id)
 			if err != nil {
@@ -470,6 +479,11 @@ func (a *App) prune() {
 	for id := range a.col.reasons {
 		if !shown[id] {
 			delete(a.col.reasons, id)
+		}
+	}
+	for id := range a.secrets {
+		if !shown[id] {
+			delete(a.secrets, id)
 		}
 	}
 	for id := range a.col.reasonH {

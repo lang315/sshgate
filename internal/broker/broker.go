@@ -5,8 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/lang315/sshgate/internal/config"
 )
 
 type Outcome string
@@ -30,6 +34,13 @@ type Transfer struct {
 	Overwrite bool     `json:"overwrite,omitempty"`
 }
 
+// Secrets is an AI's request for values a human types: which keys, for which
+// .env-style file. The values come back in Decision.Values.
+type Secrets struct {
+	Path string   `json:"path"`
+	Keys []string `json:"keys"`
+}
+
 type Request struct {
 	ID          string    `json:"id"`
 	Client      string    `json:"client"`
@@ -40,13 +51,19 @@ type Request struct {
 	Stdin       string    `json:"stdin,omitempty"`
 	Sudo        bool      `json:"sudo"`
 	Transfer    *Transfer `json:"transfer,omitempty"`
+	Secrets     *Secrets  `json:"secrets,omitempty"`
 	TimeoutSec  int       `json:"timeoutSec"`
 	ReceivedAt  time.Time `json:"receivedAt"`
+	// Expiry, when set, replaces the broker's for this request.
+	Expiry time.Duration `json:"-"`
 }
 
 type Decision struct {
 	Outcome Outcome `json:"outcome"`
 	Reason  string  `json:"reason"`
+	// Values are what the human typed for a Secrets request, by key. They go
+	// only to the waiting Submit: no event carries them.
+	Values map[string]string `json:"-"`
 }
 
 type Event struct {
@@ -67,6 +84,9 @@ var (
 	ErrNotFound          = errors.New("no such pending request")
 	ErrSendToTabStdin    = errors.New("send to tab is not available for a command with stdin")
 	ErrSendToTabTransfer = errors.New("send to tab is not available for a file transfer")
+	ErrSendToTabSecrets  = errors.New("send to tab is not available for a secrets request")
+	ErrSecretValues      = errors.New("give a value for each requested key and no other")
+	ErrValuesNotAsked    = errors.New("only a secrets request takes values")
 )
 
 type pending struct {
@@ -124,7 +144,11 @@ func (b *Broker) Submit(ctx context.Context, req Request) (Decision, error) {
 	b.o.OnEvent(Event{Kind: "pending", Request: req})
 	close(p.announced)
 
-	timer := time.NewTimer(b.o.Expiry)
+	expiry := b.o.Expiry
+	if req.Expiry > 0 {
+		expiry = req.Expiry
+	}
+	timer := time.NewTimer(expiry)
 	defer timer.Stop()
 	select {
 	case d := <-p.done:
@@ -171,26 +195,62 @@ func (b *Broker) Pending() []Request {
 	return out
 }
 
-func (b *Broker) Decide(id string, d Decision) error {
-	if d.Outcome == SentToTab {
-		b.mu.Lock()
-		for _, p := range b.q {
-			if p.req.ID == id && p.req.Stdin != "" {
-				b.mu.Unlock()
-				return ErrSendToTabStdin
-			}
-			if p.req.ID == id && p.req.Transfer != nil {
-				b.mu.Unlock()
-				return ErrSendToTabTransfer
-			}
+// checkDecision reports why d cannot answer r. Its errors never quote a value.
+func checkDecision(r Request, d Decision) error {
+	if r.Secrets == nil {
+		switch {
+		case d.Values != nil:
+			return ErrValuesNotAsked
+		case d.Outcome == SentToTab && r.Stdin != "":
+			return ErrSendToTabStdin
+		case d.Outcome == SentToTab && r.Transfer != nil:
+			return ErrSendToTabTransfer
 		}
-		b.mu.Unlock()
+		return nil
 	}
-	p := b.remove(id)
-	if p == nil {
+	switch d.Outcome {
+	case Denied:
+		return nil
+	case Allowed:
+	default:
+		return ErrSendToTabSecrets
+	}
+	if len(d.Values) != len(r.Secrets.Keys) {
+		return ErrSecretValues
+	}
+	for _, k := range r.Secrets.Keys {
+		v, ok := d.Values[k]
+		if !ok {
+			return ErrSecretValues
+		}
+		if err := config.ValidateEnvValue(v); err != nil {
+			return fmt.Errorf("%s: %w", k, err)
+		}
+	}
+	return nil
+}
+
+// Decide answers a pending request. A decision that does not fit the request
+// is refused and leaves it pending.
+func (b *Broker) Decide(id string, d Decision) error {
+	b.mu.Lock()
+	i := slices.IndexFunc(b.q, func(p *pending) bool { return p.req.ID == id })
+	if i < 0 {
+		b.mu.Unlock()
 		return ErrNotFound
 	}
+	p := b.q[i]
+	if err := checkDecision(p.req, d); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	b.q = slices.Delete(b.q, i, i+1)
+	b.mu.Unlock()
+	if d.Outcome != Allowed {
+		d.Values = nil
+	}
 	p.done <- d
+	d.Values = nil
 	<-p.announced // never report "decided" before the matching "pending"
 	b.o.OnEvent(Event{Kind: "decided", Request: p.req, Decision: d})
 	return nil

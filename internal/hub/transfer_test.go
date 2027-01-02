@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -200,6 +201,55 @@ func TestTransferRefusals(t *testing.T) {
 	ok := TransferRequest{Op: files.OpDownload, Root: proj, Local: []string{"."}, Remote: []string{"/home/f"}}
 	if err := validateTransfer(ok); err != nil {
 		t.Errorf("download into .: %v", err)
+	}
+}
+
+// The whitespace would be easy to miss on the card, and the path used is the
+// untrimmed one (issue #94).
+func TestTransferRefusesSurroundingWhitespace(t *testing.T) {
+	fx, proj := aiFiles(t)
+	reqs := map[files.Op]TransferRequest{
+		files.OpUpload:   {Server: "fs", Op: files.OpUpload, Root: proj, Local: []string{"a b", "f"}, Remote: []string{"/home/a b"}},
+		files.OpDownload: {Server: "fs", Op: files.OpDownload, Root: proj, Local: []string{"a b"}, Remote: []string{"/home/a b", "/home/f"}},
+	}
+	for op, r := range reqs {
+		if err := validateTransfer(r); err != nil {
+			t.Errorf("%s with a space inside a path: %v", op, err)
+		}
+		last := func(ps []string, pre, post string) []string {
+			ps = slices.Clone(ps)
+			ps[len(ps)-1] = pre + ps[len(ps)-1] + post
+			return ps
+		}
+		bad := map[string]TransferRequest{}
+		for _, ws := range []string{"\n", "\r", "\t", " "} {
+			b := r
+			b.Root += ws
+			bad[fmt.Sprintf("root ending in %q", ws)] = b
+			b = r
+			b.Local = last(r.Local, "", ws)
+			bad[fmt.Sprintf("local ending in %q", ws)] = b
+			b.Local = last(r.Local, ws, "")
+			bad[fmt.Sprintf("local starting with %q", ws)] = b
+			b = r
+			b.Remote = last(r.Remote, "", ws)
+			bad[fmt.Sprintf("remote ending in %q", ws)] = b
+		}
+		for name, b := range bad {
+			// An accepted request waits for a decision until the deadline.
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			_, err := fx.h.Transfer(ctx, b)
+			cancel()
+			if err == nil || err.Error() != "a path starts or ends with whitespace" {
+				t.Errorf("%s, %s: err = %v", op, name, err)
+			}
+		}
+	}
+	if n := len(fx.h.Broker().Pending()); n != 0 {
+		t.Errorf("%d pending", n)
+	}
+	if n := len(fileRecords(t, fx.store)); n != 0 {
+		t.Errorf("%d audit records", n)
 	}
 }
 

@@ -351,6 +351,13 @@ func AuditRowView(r AuditRecord, now time.Time) RowView {
 			v.Main = r.str("from") + " → " + r.str("to")
 		} else if l := r.list("remote"); len(l) > 0 {
 			v.Main = l[0]
+			if r["action"] == "secrets" {
+				verb := "write" // nothing was written unless the outcome says so
+				if r.str("outcome") == hubapi.Allowed {
+					verb = "wrote"
+				}
+				v.Main = verb + " " + strings.Join(r.list("keys"), ", ") + " to " + v.Main
+			}
 		}
 		v.Badges = []Badge{{r.str("action"), "plain"}}
 		if o := r.str("outcome"); o != "" { // an AI transfer (spec 2026-11-02)

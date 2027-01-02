@@ -28,6 +28,9 @@ func NotificationText(r hubapi.Request) (title, body string) {
 	if r.Sudo {
 		title = "AI wants to run a command with sudo"
 	}
+	if r.Secrets != nil {
+		title = "AI asks for secrets"
+	}
 	full := []rune(DisplayText(r.Server) + ": " + DisplayText(r.Command))
 	if len(full) > 120 {
 		return title, string(full[:120]) + "…"
