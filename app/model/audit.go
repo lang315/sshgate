@@ -512,11 +512,11 @@ func AuditRaw(raw json.RawMessage) string {
 	return strings.Join(lines, "\n")
 }
 
-// AuditList is the records the tab holds. "cleared" follows a lock and
-// never loads by itself; the view resets it to "idle" when the ready
-// screen is entered, and reads from "idle" only while the tab shows.
+// AuditList is the records the tab holds. The view resets it to "idle" when
+// the ready screen is entered or left, and reads from "idle" only while the
+// tab shows.
 type AuditList struct {
-	Status  string     // "idle", "loading", "loaded", "error" or "cleared"
+	Status  string     // "idle", "loading", "loaded" or "error"
 	Entries []AuditRow // newest first, one per seq
 	Held    []AuditRow // live records that arrived while scrolled away: "N new"
 	Next    int        // the Before of Load older; 0 when nothing is older
@@ -605,9 +605,6 @@ func ReleaseHeld(l AuditList) AuditList {
 	}
 	return l
 }
-
-// ClearOnLock is the list after a lock: nothing shown, nothing loads.
-func ClearOnLock() AuditList { return AuditList{Status: "cleared"} }
 
 // AuditLine is one row of the tab's list: a day heading (Heading set) or a
 // record with its view.

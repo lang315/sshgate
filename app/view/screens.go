@@ -122,7 +122,11 @@ func (a *App) buildUnlock(c *ui.Context) {
 				}
 			})
 		} else if a.lockReason != "" {
-			ui.Text(c, "Open terminals stay connected while locked. AI requests are refused until you unlock.").TextColor(t.TextMuted)
+			text := "Open terminals stay connected while locked."
+			if !a.lockAsked {
+				text += " AI requests are refused until you unlock."
+			}
+			ui.Text(c, text).TextColor(t.TextMuted)
 		}
 		if touch {
 			label := "Unlock with Touch ID"

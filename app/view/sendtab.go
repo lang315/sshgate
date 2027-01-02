@@ -10,6 +10,8 @@ import (
 // print (Electron's waitReady). A var so tests can shorten it.
 var sendReadyTimeout = 15 * time.Second
 
+var sendTimer = time.AfterFunc // replaced by a test
+
 // pendingSend is a Send to tab waiting for its tab. seq tells attempts
 // apart: a retry's wait must not end on an earlier attempt's timer.
 type pendingSend struct {
@@ -39,7 +41,7 @@ func (a *App) sendToTab(r hubapi.Request) {
 	a.sendSeq++
 	req, seq := r.ID, a.sendSeq
 	a.sends = append(a.sends, pendingSend{req: req, tab: id, command: r.Command, seq: seq})
-	time.AfterFunc(sendReadyTimeout, func() { a.Update(func() { a.endSend(req, seq, "terminal did not become ready") }) })
+	sendTimer(sendReadyTimeout, func() { a.Update(func() { a.endSend(req, seq, "terminal did not become ready") }) })
 	a.flushSends(id)
 }
 

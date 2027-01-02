@@ -253,7 +253,7 @@ func TestAuditLockClearsAndUnlockReadsAgain(t *testing.T) {
 		t.Fatal("the row did not expand before the lock")
 	}
 
-	// The locked note lands before the status reply: nothing shows, nothing reads.
+	// Behind the lock nothing shows and nothing reads.
 	gate := make(chan struct{})
 	d.set(func() {
 		d.status.Locked = true
@@ -262,7 +262,7 @@ func TestAuditLockClearsAndUnlockReadsAgain(t *testing.T) {
 	d.resetCalls()
 	note(t, a, tt, "locked", map[string]string{"reason": "manual"})
 	note(t, a, tt, "audit.appended", execEntry(2, "echo behind the lock", "denied"))
-	if a.Screen() != model.ScreenReady || tt.HasText("echo one") || a.audit.list.Status != "cleared" || calls(d, "audit.read") != 0 {
+	if a.Screen() != model.ScreenLocked || tt.HasText("echo one") || a.audit.list.Status != "idle" || calls(d, "audit.read") != 0 {
 		t.Fatalf("screen %s list %+v reads %d", a.Screen(), a.audit.list, calls(d, "audit.read"))
 	}
 	close(gate)
@@ -295,10 +295,11 @@ func TestAuditStaleReplyDropped(t *testing.T) {
 	if a.audit.list.Status != "loading" || !tt.HasText("Loading…") {
 		t.Fatalf("list %+v", a.audit.list)
 	}
+	d.set(func() { d.status.Locked = true })
 	note(t, a, tt, "locked", map[string]string{"reason": "manual"})
 	close(gate)
 	tt.flush()
-	if a.audit.list.Status != "cleared" || len(a.audit.list.Entries) != 0 {
+	if a.audit.list.Status != "idle" || len(a.audit.list.Entries) != 0 {
 		t.Fatalf("a stale reply landed: %+v", a.audit.list)
 	}
 }

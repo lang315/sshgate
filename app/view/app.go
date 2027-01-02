@@ -49,6 +49,7 @@ type App struct {
 	screen                                  model.Screen
 	servers                                 []hubapi.Server
 	lockHosts                               []string
+	lockAsked                               bool // the lock screen waits for status to say whether auto-allow still runs
 	dropped                                 map[string]bool
 	lockReason, unlockErr, createErr, alert string
 
@@ -224,7 +225,7 @@ func (a *App) refresh() {
 		if rgen < a.refreshApplied {
 			return // the hub serves calls concurrently: an older reply may land last
 		}
-		a.refreshApplied = rgen
+		a.refreshApplied, a.lockAsked = rgen, false
 		if err != nil {
 			a.status, a.lockHosts = nil, []string{}
 		} else {
@@ -235,6 +236,11 @@ func (a *App) refresh() {
 	})
 }
 
+// setScreen shows the screen the hub's state asks for. What ends with the
+// ready screen (a lock, a hub that does not answer) ends here: lists, dialogs
+// and the secrets typed in them, sends and confirms that wait. HubState drops
+// more, for a hub that stopped.
+// Terminals, tunnels and Files tabs stay.
 func (a *App) setScreen() {
 	next := model.ScreenFor(a.hubState, a.status)
 	prev := a.screen
@@ -266,6 +272,7 @@ func (a *App) setScreen() {
 		a.reloadTunnels()
 	default:
 		a.servers, a.ranLocked = nil, nil
+		a.failSends("vault locked") // nothing is pasted behind this screen; a hub stop dropped them already
 		a.dropDialogs()
 		a.dropConfirms()
 	}
@@ -313,12 +320,14 @@ func (a *App) Note(method string, params json.RawMessage) {
 	switch e := ev.(type) {
 	case hubapi.LockedEvent:
 		a.lockReason = model.LockKind(e.Reason, a.lockReason)
-		a.auditLocked()
-		a.secrets = nil             // at the note, as endReveal below
-		a.failSends("vault locked") // nothing is pasted behind the lock screen
-		a.servers = model.DropOnLock(a.servers)
-		a.endReveal() // at the note, not at the status reply that drops the editor
+		if a.status != nil { // lock now: the status reply may take callTimeout
+			s := *a.status
+			s.Locked = true
+			a.status, a.lockAsked = &s, true
+			a.setScreen()
+		}
 		a.refresh()
+		a.refreshApplied = a.refreshGen // a reply asked for before the note still says unlocked
 	case hubapi.AutoOffEvent:
 		a.dropped[e.Server] = true
 		a.lockHosts = model.DropLockHost(a.lockHosts, e.Server)

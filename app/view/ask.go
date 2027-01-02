@@ -9,7 +9,7 @@ import (
 // unless still says that the answer came too late. still is taken when the
 // question is asked: whileHub, whileScreen, a latest, or nil for an answer
 // that always counts. done may check more, such as its dialog still being
-// open. dial is the one exception: a late terminal must be closed, not dropped.
+// open. dial does without it: a late terminal must be closed, not dropped.
 func ask[T any](a *App, still func() bool, work func(h *hubapi.Client) (T, error), done func(T, error)) {
 	go func() {
 		v, err := work(a.hub())
