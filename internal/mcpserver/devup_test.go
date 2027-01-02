@@ -247,7 +247,7 @@ func TestDevDeniedAtEachStep(t *testing.T) {
 	}{
 		{"dev-up", "dev-up 1/4", 0, []string{"`up` did not run", "may still be open"}},
 		{"dev-up", "dev-up 2/4", 1, []string{"`up` did not run", "may still be open"}},
-		{"dev-up", "dev-up 3/4", 2, []string{"`up` did not finish on box, where the folder is now at main ", "may still be open"}},
+		{"dev-up", "dev-up 3/4", 2, []string{"no result from `up` on box, where the folder is now at main ", "may still be open"}},
 		{"dev-down", "dev-down", 1, []string{"the Stack's ports were not closed"}},
 	} {
 		_, _, srv, calls := devProject(t, nil)

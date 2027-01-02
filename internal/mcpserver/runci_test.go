@@ -212,6 +212,9 @@ func TestRunCISentToTabIsNotAPass(t *testing.T) {
 		if !res.IsError || strings.Contains(text(res), "passed") || !strings.Contains(text(res), "terminal") {
 			t.Errorf("%s: %v %q", step, res.IsError, text(res))
 		}
+		if step == "checkout" && !strings.HasPrefix(text(res), "CI did not run: ") {
+			t.Errorf("the answer does not say the CI command never ran: %q", text(res))
+		}
 	}
 }
 

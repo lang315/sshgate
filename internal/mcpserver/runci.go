@@ -167,7 +167,7 @@ func (d bridgeDoor) checkout(ctx context.Context, req *mcp.CallToolRequest, serv
 	}
 	out, r := d.exec(ctx, req, server, plan.Command, step(2), 600)
 	if r != nil {
-		return b, r
+		return b, textErr(failed + ": " + text0(r))
 	}
 	if out.ExitCode != 0 {
 		return b, textErr(failed + ": the checkout failed\n" + layoutExec(out.ExitCode, out.Stdout, out.Stderr, out.Redacted) +

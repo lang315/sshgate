@@ -96,7 +96,7 @@ func (d bridgeDoor) devUp(ctx context.Context, req *mcp.CallToolRequest, in brid
 	where := fmt.Sprintf("%s, where the folder is now at %s %s", in.Server, b.Branch, b.Commit[:7])
 	out, r := d.exec(ctx, req, in.Server, runIn(c.Dir, c.Up), step(3), c.TimeoutSec)
 	if r != nil {
-		return textErr("`up` did not finish on " + where + ": " + text0(r) + "\nnote: no port was opened by this run" + earlierPorts)
+		return textErr("no result from `up` on " + where + ": " + text0(r) + "\nnote: no port was opened by this run" + earlierPorts)
 	}
 	ran := layoutExec(out.ExitCode, out.Stdout, out.Stderr, out.Redacted)
 	if out.ExitCode != 0 {
