@@ -3,6 +3,7 @@ package view
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +23,14 @@ type confirmState struct {
 	checkFail bool
 	err       string
 	lc        *model.ListChanges
+	scroll    ui.ScrollState // the consent text, when the window is too small for it
+	seen      float32        // how far down it has been scrolled
+}
+
+// read reports that no consent text is left below what was scrolled to.
+func (cf *confirmState) read() bool {
+	cf.seen = max(cf.seen, cf.scroll.Y)
+	return cf.seen >= cf.scroll.MaxY-1
 }
 
 // openConfirm shows the dialog and, unless the host is refused, runs the
@@ -53,31 +62,47 @@ func (a *App) openConfirm(s *hubapi.Server) {
 
 // buildConfirm is the dialog: Cancel has the focus, so Enter and Esc
 // cancel; Enable is mouse-only and waits AllowDelay after the dialog opens
-// or anything it shows changes.
+// or anything it shows changes, and until all of the text has been in view.
 func (a *App) buildConfirm(c *ui.Context) {
 	t := c.Theme()
 	ed, now := a.editor, a.Now()
 	cf, d := ed.confirm, ed.draft
 	remote := model.RemoteTunnels(a.tunnels, ed.name)
-	key := model.DialogChangeKey(d.AutoAllow, cf.ask.RootNew, cf.ask.SudoNew, d.AutoAllowSudo, cf.check, cf.checkFail, cf.err, remote)
+	key := model.DialogChangeKey(d.AutoAllow, cf.ask.RootNew, cf.ask.SudoNew, d.AutoAllowSudo, cf.check, cf.checkFail, cf.err, remote) + fmt.Sprint(cf.read())
 	guard(c, &cf.lc, key, now)
 	enabled := func(now time.Time) bool {
-		return !ed.busy && model.EnableAllowed(cf.refused, cf.lc.At, now)
+		return !ed.busy && cf.read() && model.EnableAllowed(cf.refused, cf.lc.At, now)
 	}
 	name := model.DisplayText(ed.name)
 	title := "Auto-allow AI commands on " + name
 	answer := 0 // 1 enable, 2 cancel
 	open := true
 	m := modal(c.Key(fmt.Sprintf("auto-%p", cf)), &open, func() { // keyed: Cancel takes the focus on each open
-		ui.Column(c).Width(560).MaxHeightPercent(100).Gap(10).Children(func() {
+		ui.Column(c).Width(640).MaxHeightPercent(100).Gap(10).Children(func() {
 			ui.Text(c, title).Bold().FontSize(16)
 			if cf.refused != "" {
 				ui.Text(c, "Auto-allow is not available here: "+model.DisplayText(cf.refused)).TextColor(t.Danger)
 			} else {
 				// Scrolls in a small window, so the buttons always show.
-				ui.Scroll(c).Gap(10).MinHeight(0).Shrink(1).Label("What auto-allow does").Children(func() {
+				ui.Scroll(c).Gap(10).MinHeight(0).Shrink(1).TrackScroll(&cf.scroll).Label("What auto-allow does").Children(func() {
 					a.buildConfirmBody(c, cf, d, name, remote, now)
 				})
+				if !cf.read() {
+					ui.Text(c, "Scroll down to read the rest; Enable waits for it.").Bold()
+				}
+				// Below the scroll: the answer comes late and must not land out of view.
+				switch {
+				case cf.checkFail:
+					ui.Text(c, "Could not check this host's sudo access.").TextColor(t.TextMuted)
+				case cf.check == nil:
+					ui.Text(c, "Checking whether this account has root access…").TextColor(t.TextMuted)
+				case cf.check.UID == 0 || cf.check.PasswordlessSudo:
+					s := "This is root access: the AI can do anything on this host."
+					if !d.AutoAllowSudo {
+						s += " sudo-exec asking does not limit it."
+					}
+					ui.Text(c, s).TextColor(t.Danger)
+				}
 			}
 			if cf.err != "" {
 				ui.Text(c, model.DisplayText(cf.err)).TextColor(t.Danger)
@@ -114,32 +139,33 @@ func (a *App) buildConfirmBody(c *ui.Context, cf *confirmState, d model.HostDraf
 			body()
 		})
 	}
-	asks := "request-secrets, opening ports, and a 3rd command while 2 run."
-	if !d.AutoAllowSudo {
-		asks = "sudo-exec, " + asks
-	}
 	part("Runs without asking", func() {
-		ui.Text(c, "Any command this account can run on "+name+", and copying files between it and the AI's project folder on this computer.")
+		ui.Text(c, "Any command this account can run on "+name+", and copying files between it and the folder the AI works in on this computer.")
 		if cf.ask.RootNew {
-			ui.Text(c, "Allowing root: the AI runs as root, and a command it plants can capture sudo or su passwords you type or store").TextColor(t.Danger)
+			ui.Text(c, "Allowing root: on a root login or a su host the AI runs as root, and a command it plants can capture sudo or su passwords you type or store").TextColor(t.Danger)
+		} else if d.AutoAllowRoot {
+			ui.Text(c, "Root hosts are allowed here: a command the AI plants can capture sudo or su passwords you type or store.").TextColor(t.Danger)
 		}
 		if cf.ask.SudoNew {
 			ui.Text(c, "sudo-exec will run without asking: the AI has full root on this host").TextColor(t.Danger)
-		}
-		if d.AutoAllowSudo && !cf.ask.SudoNew {
+		} else if d.AutoAllowSudo {
 			ui.Text(c, "sudo-exec also runs without asking on this host, the same as plain exec.")
-		}
-		if cf.check != nil && (cf.check.UID == 0 || cf.check.PasswordlessSudo) {
-			ui.Text(c, "This is root access: the AI can do anything on this host.").TextColor(t.Danger)
-		}
-		if cf.checkFail {
-			ui.Text(c, "Could not check this host's sudo access.").TextColor(t.TextMuted)
 		}
 	})
 	part("Risks", func() {
-		ui.Text(c, "Text the AI reads can plant commands it then runs (prompt injection). What it leaves behind (cron jobs, SSH keys, shell startup files) stays after auto-allow ends. Any program running as your user on this computer can use this access too.")
+		ui.Text(c, "It can delete or change anything this account can, by mistake or because text it read planted a command (prompt injection).")
+		ui.Text(c, "It can replace files in the folder it works in, including code you later run, and copy any file there, such as .env, to this host.")
+		ui.Text(c, "What commands print goes to the AI; only recognised secrets are masked.")
+		ui.Text(c, "What it leaves behind (cron jobs, SSH keys, shell startup files) stays after auto-allow ends.")
+		ui.Text(c, "Any program running as your user on this computer can use this access too.")
 	})
-	part("Still asks you", func() { ui.Text(c, asks+" While the app is locked, these fail instead.") })
+	part("Still asks you", func() {
+		asks := "request-secrets, opening ports, and a 3rd command or copy while 2 run. While the app is locked, these fail instead."
+		if !d.AutoAllowSudo {
+			asks = "sudo-exec, " + asks
+		}
+		ui.Text(c, asks)
+	})
 	if len(remote) > 0 {
 		ui.Column(c).Gap(4).Padding(8, 12).Radius(8).Background(tok(c).DangerTint).Children(func() {
 			ui.Text(c, "Remote tunnels running on this host reach your machine:")
@@ -181,8 +207,17 @@ func (a *App) buildPaused(c *ui.Context, lc **model.ListChanges) {
 	for i, h := range hosts {
 		names[i] = model.DisplayText(h)
 	}
+	sudo := ""
+	for _, s := range a.servers {
+		if s.AutoAllowSudo && slices.Contains(hosts, s.Name) {
+			sudo += ", " + model.DisplayText(s.Name)
+		}
+	}
+	if sudo != "" {
+		sudo = " sudo-exec too on " + sudo[2:] + "."
+	}
 	ui.Row(c).Gap(8).Padding(8, 12).Radius(8).Background(tok(c).WaitTint).Role(ui.RoleStatus).Children(func() {
-		ui.Text(c, "Auto-allow is paused on "+strings.Join(names, ", ")+". Once resumed, the AI runs commands there without asking, also while the app is locked.").Grow(1)
+		ui.Text(c, "Auto-allow is paused on "+strings.Join(names, ", ")+". Once resumed, the AI runs commands and copies files there without asking, also while the app is locked."+sudo).Grow(1)
 		if decisionButton(c, "Resume", "Resume", ok, toneAccent) && model.TrustEnabled((*lc).At, a.Now()) {
 			a.setAuto(hosts, "forever", "resume")
 		}

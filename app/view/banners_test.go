@@ -7,7 +7,7 @@ import (
 	"github.com/lang315/sshgate/app/hubapi"
 )
 
-const pausedBox = "Auto-allow is paused on box. Once resumed, the AI runs commands there without asking, also while the app is locked."
+const pausedBox = "Auto-allow is paused on box. Once resumed, the AI runs commands and copies files there without asking, also while the app is locked."
 
 func pausedApp(t *testing.T) (*App, *tester, *fakeDoor, *clock) {
 	s := autoBox()
@@ -140,5 +140,16 @@ func TestRanWhileLockedBanner(t *testing.T) {
 	tt.flush()
 	if tt.HasText(ran) {
 		t.Fatal("the last lock's runs outlived the next lock")
+	}
+}
+
+// Resume brings sudo-exec back with it, so the banner says where.
+func TestPausedBannerNamesSudoHosts(t *testing.T) {
+	s := autoBox()
+	s.AutoAllow, s.AutoAllowSudo = &hubapi.AutoAllow{Forever: true, Paused: true}, true
+	_, tt, _, _ := newApp(t, &fakeDoor{status: hubapi.Status{HasVault: true}, servers: []hubapi.Server{s}})
+	tt.flush()
+	if !tt.HasText(pausedBox + " sudo-exec too on box.") {
+		t.Fatalf("%q", tt.Texts())
 	}
 }
