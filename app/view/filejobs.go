@@ -41,20 +41,19 @@ func (a *App) startJob(id, op string, sources []string, dest, folder, label stri
 	j := &fileJob{id: fmt.Sprintf("f%d", a.jobSeq), tab: id, op: op, label: label, folder: folder, dest: dest, state: "planning"}
 	v.jobs = append(v.jobs, j)
 	a.jobs[j.id] = j
-	gen, server := a.hubGen, v.server
+	server := v.server
 	remoteDest := dest
 	if op == "delete" {
 		remoteDest = ""
 	}
-	go func() {
-		err := a.hub().FilesPlan(context.Background(), j.id, server, op, sources, remoteDest)
-		a.Update(func() {
-			if err != nil && gen == a.hubGen {
-				a.filesCancel(j.id) // the hub may have accepted a plan that timed out here
-				a.finishJob(j, nil, err.Error())
-			}
-		})
-	}()
+	a.tell(a.whileHub(), func(h *hubapi.Client) error {
+		return h.FilesPlan(context.Background(), j.id, server, op, sources, remoteDest)
+	}, func(err error) {
+		if err != nil {
+			a.filesCancel(j.id) // the hub may have accepted a plan that timed out here
+			a.finishJob(j, nil, err.Error())
+		}
+	})
 	return j
 }
 
@@ -76,7 +75,7 @@ func (a *App) fileNote(ev any) {
 		switch {
 		case act == "cancel":
 			a.filesCancel(j.id) // a cancel sent while planning can be lost: files.done ends it
-		case !a.ready(a.hubGen):
+		case !a.isReady():
 			a.cancelLocked(j)
 		case act == "confirm":
 			j.state = "confirm"
@@ -97,16 +96,12 @@ func (a *App) fileNote(ev any) {
 // runJob sends files.run once: the job leaves planning and confirm here.
 func (a *App) runJob(j *fileJob, conflict string) {
 	j.state = "running"
-	gen := a.hubGen
-	go func() {
-		err := a.hub().FilesRun(context.Background(), j.id, conflict)
-		a.Update(func() {
-			if err != nil && gen == a.hubGen && j.state != "done" {
-				a.filesCancel(j.id)
-				a.finishJob(j, nil, err.Error())
-			}
-		})
-	}()
+	a.tell(a.whileHub(), func(h *hubapi.Client) error { return h.FilesRun(context.Background(), j.id, conflict) }, func(err error) {
+		if err != nil && j.state != "done" {
+			a.filesCancel(j.id)
+			a.finishJob(j, nil, err.Error())
+		}
+	})
 }
 
 // cancelJob is a row's Cancel while planning or running: files.done ends it.
@@ -134,7 +129,7 @@ func (a *App) finishJob(j *fileJob, d *hubapi.FilesDone, err string) {
 	j.state, j.done, j.err = "done", d, err
 	delete(a.jobs, j.id)
 	v := a.files[j.tab]
-	if d == nil || j.op == "download" || v == nil || !a.ready(a.hubGen) {
+	if d == nil || j.op == "download" || v == nil || !a.isReady() {
 		return
 	}
 	switch model.RelistAfterJob(j.folder, v.shown, v.requested, v.loading) {
@@ -169,26 +164,24 @@ func (a *App) transfers(server string) int {
 
 // pickUpload asks for files (or folders) to upload into the folder shown
 // when the picker opened, which its title names. The answer is dropped if
-// the hub stopped, the vault locked, or the tab closed meanwhile.
+// the hub stopped, the vault is locked, or the tab closed meanwhile; the
+// system's picker outlives a lock and an unlock, as the tab does.
 func (a *App) pickUpload(id string, dirs bool) {
 	v := a.files[id]
-	gen, folder, sh := a.hubGen, v.shown, a.shell()
+	folder, sh := v.shown, a.shell()
 	title := model.UploadTitle(v.server, folder)
-	go func() {
-		paths, err := sh.PickPaths(title, dirs)
-		a.Update(func() {
-			if !a.ready(gen) || a.files[id] != v {
-				return
-			}
-			if err != nil {
-				v.err = err.Error()
-				return
-			}
-			if len(paths) > 0 {
-				a.startJob(id, "upload", paths, folder, folder, model.JobLabel(baseNames(paths)))
-			}
-		})
-	}()
+	ask(a, a.whileHub(), func(*hubapi.Client) ([]string, error) { return sh.PickPaths(title, dirs) }, func(paths []string, err error) {
+		if !a.isReady() || a.files[id] != v {
+			return
+		}
+		if err != nil {
+			v.err = err.Error()
+			return
+		}
+		if len(paths) > 0 {
+			a.startJob(id, "upload", paths, folder, folder, model.JobLabel(baseNames(paths)))
+		}
+	})
 }
 
 // pickDownload asks for a local folder, then downloads what was selected
@@ -203,23 +196,20 @@ func (a *App) pickDownload(id string) {
 	for _, x := range sel {
 		sources, names = append(sources, model.JoinPath(v.shown, x.Name)), append(names, x.Name)
 	}
-	gen, folder, sh := a.hubGen, v.shown, a.shell()
+	folder, sh := v.shown, a.shell()
 	title := model.DownloadTitle(v.server)
-	go func() {
-		dest, err := sh.PickFolder(title)
-		a.Update(func() {
-			if !a.ready(gen) || a.files[id] != v {
-				return
-			}
-			if err != nil {
-				v.err = err.Error()
-				return
-			}
-			if dest != "" {
-				a.startJob(id, "download", sources, dest, folder, model.JobLabel(names))
-			}
-		})
-	}()
+	ask(a, a.whileHub(), func(*hubapi.Client) (string, error) { return sh.PickFolder(title) }, func(dest string, err error) {
+		if !a.isReady() || a.files[id] != v {
+			return
+		}
+		if err != nil {
+			v.err = err.Error()
+			return
+		}
+		if dest != "" {
+			a.startJob(id, "download", sources, dest, folder, model.JobLabel(names))
+		}
+	})
 }
 
 // removeFiles plans a delete of the selection; its dialog shows once
@@ -245,7 +235,7 @@ func (a *App) removeFiles(id string) {
 // absolute and present (Electron's grantDropped).
 func (a *App) dropFiles(id string, paths []string) {
 	v := a.files[id]
-	if v == nil || len(paths) == 0 || !a.ready(a.hubGen) || !model.ActionsReady(v.listing, v.loading) {
+	if v == nil || len(paths) == 0 || !a.isReady() || !model.ActionsReady(v.listing, v.loading) {
 		return
 	}
 	if len(paths) > model.MaxDrop {

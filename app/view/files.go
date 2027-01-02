@@ -15,7 +15,7 @@ import (
 
 // filesTab is one Files tab (Electron's FilesView.tsx). shown is the
 // folder listed, which every action targets; requested the one the newest
-// load asked for; pathIn the Path field. loadGen drops a superseded load's
+// load asked for; pathIn the Path field. load drops a superseded load's
 // reply; relist is a job folder to list again when the load in flight ends.
 type filesTab struct {
 	server                   string
@@ -24,7 +24,7 @@ type filesTab struct {
 	rows                     []hubapi.FileEntry // the listing as shown: hidden names filtered, sorted
 	err                      string
 	loading                  bool
-	loadGen                  int
+	load                     latest
 	relist                   string
 	ls                       ui.ListState
 	sel                      int
@@ -74,22 +74,19 @@ func (a *App) openFiles(server string) string {
 // folder may be gone).
 func (a *App) loadFiles(id, p string, trust *hubapi.Trust, homeOnFail bool) {
 	v := a.files[id]
-	v.loadGen++
-	gen, lg, server := a.hubGen, v.loadGen, v.server
+	server := v.server
 	v.requested, v.loading, v.err, v.pathIn = p, true, "", p
 	a.prompts.Drop(id) // a newer load supersedes a prompt still waiting
-	go func() {
-		l, err := a.hub().FilesList(context.Background(), server, p, trust)
-		a.Update(func() { a.listed(id, gen, lg, l, err, trust != nil, homeOnFail) })
-	}()
+	ask(a, v.load.next(a.whileHub()), func(h *hubapi.Client) (hubapi.FileListing, error) {
+		return h.FilesList(context.Background(), server, p, trust)
+	}, func(l hubapi.FileListing, err error) { a.listed(id, v, l, err, trust != nil, homeOnFail) })
 }
 
 // listed applies a files.list reply, unless its hub stopped, its tab
 // closed, or a later load superseded it. A reply landing behind the lock
 // screen still applies: the tab shows it after the unlock.
-func (a *App) listed(id string, gen, lg int, l hubapi.FileListing, err error, trusted, homeOnFail bool) {
-	v := a.files[id]
-	if v == nil || gen != a.hubGen || lg != v.loadGen {
+func (a *App) listed(id string, v *filesTab, l hubapi.FileListing, err error, trusted, homeOnFail bool) {
+	if a.files[id] != v {
 		return
 	}
 	if err == nil && l.Status == "hostKeyUnknown" {
@@ -128,7 +125,7 @@ func (a *App) listed(id string, gen, lg int, l hubapi.FileListing, err error, tr
 	}
 	if f := v.relist; f != "" {
 		v.relist = ""
-		if f == v.shown && f == v.requested && a.ready(gen) {
+		if f == v.shown && f == v.requested && a.isReady() {
 			a.loadFiles(id, f, nil, false)
 		}
 	}
@@ -181,7 +178,7 @@ func (a *App) endFiles() {
 	for _, v := range a.files {
 		if v.loading {
 			v.loading, v.relist = false, ""
-			v.loadGen++
+			v.load.drop()
 			if v.listing == nil {
 				v.err = "hub restarted"
 			}
@@ -388,28 +385,25 @@ func (a *App) submitName(id string) {
 		return
 	}
 	nd.busy, nd.err = true, ""
-	gen, server, name := a.hubGen, v.server, nd.value
-	go func() {
-		var err error
+	server, name := v.server, nd.value
+	a.tell(a.whileHub(), func(h *hubapi.Client) error {
 		if nd.rename {
-			err = a.hub().FilesRename(context.Background(), server, model.JoinPath(nd.folder, nd.from), model.JoinPath(nd.folder, name))
-		} else {
-			err = a.hub().FilesMkdir(context.Background(), server, model.JoinPath(nd.folder, name))
+			return h.FilesRename(context.Background(), server, model.JoinPath(nd.folder, nd.from), model.JoinPath(nd.folder, name))
 		}
-		a.Update(func() {
-			if gen != a.hubGen || a.files[id] != v || v.name != nd {
-				return
-			}
-			nd.busy = false
-			if err != nil {
-				nd.err = err.Error()
-				return
-			}
-			v.name = nil
-			v.ls.Handle.Focus()
-			if nd.folder == v.shown && a.ready(gen) {
-				a.loadFiles(id, v.shown, nil, false)
-			}
-		})
-	}()
+		return h.FilesMkdir(context.Background(), server, model.JoinPath(nd.folder, name))
+	}, func(err error) {
+		if a.files[id] != v || v.name != nd {
+			return
+		}
+		nd.busy = false
+		if err != nil {
+			nd.err = err.Error()
+			return
+		}
+		v.name = nil
+		v.ls.Handle.Focus()
+		if nd.folder == v.shown && a.isReady() {
+			a.loadFiles(id, v.shown, nil, false)
+		}
+	})
 }

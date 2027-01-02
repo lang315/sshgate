@@ -66,3 +66,9 @@ func TestNotificationTextForSecrets(t *testing.T) {
 		t.Fatal(title, body)
 	}
 }
+
+func TestNotificationTextForTransfer(t *testing.T) {
+	if title, _ := NotificationText(hubapi.Request{Server: "box", Command: "upload 1 file", Transfer: &hubapi.Transfer{}}); title != "AI wants to copy files" {
+		t.Fatal(title)
+	}
+}

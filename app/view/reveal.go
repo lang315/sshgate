@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/lang315/sshgate/app/hubapi"
 	"github.com/lang315/sshgate/app/model"
 	"github.com/lang315/sshgate/app/touchid"
 )
@@ -23,7 +24,7 @@ type revealState struct {
 	pw       string // the typed master password; goes with the dialog
 	busy     bool   // a typed reveal is at the hub
 	touching bool   // a Touch ID sheet is up (or its reveal is at the hub)
-	seq      int    // bumped per call; an answer for an older call is dropped
+	asked    latest // an answer for an older call is dropped
 	err      string
 	value    string
 	at       time.Time
@@ -90,38 +91,32 @@ func (a *App) revealTyped() {
 // stopped, the vault locked, the editor closed, the dialog was cancelled or a
 // later call replaced it.
 func (a *App) revealDo(ed *editorState, r *revealState, touch bool, call func() (string, error)) {
-	gen := a.hubGen
-	r.seq++
-	seq := r.seq
-	go func() {
-		v, err := call()
-		a.Update(func() {
-			if !a.ready(gen) || a.editor != ed || ed.reveal != r || r.seq != seq {
-				return
+	ask(a, r.asked.next(a.whileScreen()), func(*hubapi.Client) (string, error) { return call() }, func(v string, err error) {
+		if a.editor != ed || ed.reveal != r {
+			return
+		}
+		if touch {
+			r.touching = false
+		} else {
+			r.busy = false
+		}
+		switch {
+		case err == nil:
+			r.value, r.at = v, a.Now()
+		case errors.Is(err, touchid.ErrCancelled), errors.Is(err, touchid.ErrOff):
+			// the password field stays the way in
+		case errors.Is(err, touchid.ErrUnavailable):
+			r.err = "Touch ID is not available right now. Type the master password."
+		case errors.Is(err, touchid.ErrReset):
+			r.err = "Touch ID was turned off because your fingerprints changed or your master password is different. Type the master password, and turn Touch ID on again in Settings."
+			a.loadTouch()
+		default:
+			r.err = err.Error()
+			if a.Touch != nil {
+				a.loadTouch() // a reset deleted touchid.json
 			}
-			if touch {
-				r.touching = false
-			} else {
-				r.busy = false
-			}
-			switch {
-			case err == nil:
-				r.value, r.at = v, a.Now()
-			case errors.Is(err, touchid.ErrCancelled), errors.Is(err, touchid.ErrOff):
-				// the password field stays the way in
-			case errors.Is(err, touchid.ErrUnavailable):
-				r.err = "Touch ID is not available right now. Type the master password."
-			case errors.Is(err, touchid.ErrReset):
-				r.err = "Touch ID was turned off because your fingerprints changed or your master password is different. Type the master password, and turn Touch ID on again in Settings."
-				a.loadTouch()
-			default:
-				r.err = err.Error()
-				if a.Touch != nil {
-					a.loadTouch() // a reset deleted touchid.json
-				}
-			}
-		})
-	}()
+		}
+	})
 }
 
 // buildRevealValue draws f's shown value under its field, read-only and not

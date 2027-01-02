@@ -114,10 +114,10 @@ func TestFlowAudit(t *testing.T) {
 	}, "the denied row's detail")
 
 	// With the tab open, a new record appears without Refresh.
-	gen := f.a.audit.gen // every read bumps it
+	gen := f.a.audit.read // every read bumps it
 	f.denyWaiting(f.auditExec("l1", "echo audit-live"), "echo audit-live")
 	f.auditFirst("echo audit-live")
-	if f.a.audit.gen != gen {
+	if f.a.audit.read != gen {
 		t.Fatal("a live record read the log again")
 	}
 

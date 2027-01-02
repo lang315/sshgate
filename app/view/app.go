@@ -42,6 +42,7 @@ type App struct {
 	hubState                                model.HubState
 	hubSince                                time.Time // when restarting began, for the countdown
 	hubGen                                  int       // bumped when the hub stops: replies from the old one are dropped
+	screenGen                               int       // bumped when another screen shows: see whileScreen
 	refreshGen, refreshApplied              int       // status calls issued, and the newest whose reply was applied
 	status                                  *hubapi.Status
 	screen                                  model.Screen
@@ -54,7 +55,8 @@ type App struct {
 	seen         map[string]bool
 	decidedSince map[string]bool
 	pendingSince map[string]bool
-	seedGen      int
+	seedRead     latest
+	serversRead  latest
 	secretSeq    int // numbers the secretForms made
 	seedErr      string
 	aiOpen       bool
@@ -217,23 +219,20 @@ func (a *App) HubState(st hubproc.State) {
 func (a *App) refresh() {
 	a.dropped = map[string]bool{}
 	a.refreshGen++
-	gen, rgen := a.hubGen, a.refreshGen
-	go func() {
-		s, err := a.hub().Status(context.Background())
-		a.Update(func() {
-			if gen != a.hubGen || rgen < a.refreshApplied {
-				return // the hub serves calls concurrently: an older reply may land last
-			}
-			a.refreshApplied = rgen
-			if err != nil {
-				a.status, a.lockHosts = nil, []string{}
-			} else {
-				a.status = &s
-				a.lockHosts = model.LockHostsFrom(s.AutoHosts, a.dropped)
-			}
-			a.setScreen()
-		})
-	}()
+	rgen := a.refreshGen
+	ask(a, a.whileHub(), func(h *hubapi.Client) (hubapi.Status, error) { return h.Status(context.Background()) }, func(s hubapi.Status, err error) {
+		if rgen < a.refreshApplied {
+			return // the hub serves calls concurrently: an older reply may land last
+		}
+		a.refreshApplied = rgen
+		if err != nil {
+			a.status, a.lockHosts = nil, []string{}
+		} else {
+			a.status = &s
+			a.lockHosts = model.LockHostsFrom(s.AutoHosts, a.dropped)
+		}
+		a.setScreen()
+	})
 }
 
 func (a *App) setScreen() {
@@ -243,6 +242,7 @@ func (a *App) setScreen() {
 	if next == prev {
 		return
 	}
+	a.screenGen++ // before the reads below: answers from the last screen are late now
 	if prev == model.ScreenReady || next == model.ScreenReady {
 		a.auditReset()
 		a.keysReset()
@@ -271,47 +271,34 @@ func (a *App) setScreen() {
 	}
 }
 
+// reloadServers reads the host list; only the newest read counts, since the
+// hub may answer an older one last.
 func (a *App) reloadServers() {
-	gen := a.hubGen
-	go func() {
-		s, err := a.hub().Servers(context.Background())
-		a.Update(func() {
-			if gen != a.hubGen {
-				return
-			}
-			if err != nil {
-				s = nil
-			}
-			a.servers = s
-		})
-	}()
+	ask(a, a.serversRead.next(a.whileScreen()), func(h *hubapi.Client) ([]hubapi.Server, error) { return h.Servers(context.Background()) }, func(s []hubapi.Server, err error) {
+		if err != nil {
+			s = nil
+		}
+		a.servers = s
+	})
 }
 
 func (a *App) seed() {
-	a.seedGen++
-	gen, hubGen := a.seedGen, a.hubGen
 	a.decidedSince, a.pendingSince = map[string]bool{}, map[string]bool{}
-	go func() {
-		p, err := a.hub().Pending(context.Background())
-		a.Update(func() {
-			if gen != a.seedGen || hubGen != a.hubGen {
-				return
-			}
-			if err != nil {
-				a.seedErr = err.Error()
-				return
-			}
-			a.items = model.MergeSeed(a.items, p, a.decidedSince, a.pendingSince, a.Now())
-			a.prune()
-			a.seedErr = ""
-			for _, r := range p {
-				a.seen[r.ID] = true
-			}
-			if len(p) > 0 {
-				a.aiOpen = true
-			}
-		})
-	}()
+	ask(a, a.seedRead.next(a.whileHub()), func(h *hubapi.Client) ([]hubapi.Request, error) { return h.Pending(context.Background()) }, func(p []hubapi.Request, err error) {
+		if err != nil {
+			a.seedErr = err.Error()
+			return
+		}
+		a.items = model.MergeSeed(a.items, p, a.decidedSince, a.pendingSince, a.Now())
+		a.prune()
+		a.seedErr = ""
+		for _, r := range p {
+			a.seen[r.ID] = true
+		}
+		if len(p) > 0 {
+			a.aiOpen = true
+		}
+	})
 }
 
 // Note handles a hub notification; nothing here calls the hub but status,
@@ -374,52 +361,43 @@ func (a *App) unlock(pw string) {
 		return
 	}
 	a.busy, a.password = true, ""
-	gen := a.hubGen
-	go func() {
-		r, err := a.hub().Unlock(context.Background(), pw)
-		a.Update(func() {
-			a.busy = false
-			if err != nil {
-				a.unlockErr = err.Error()
-			} else {
-				a.unlockErr, a.lockReason = "", ""
-			}
-			if err == nil && gen == a.hubGen {
-				a.ranLocked = model.KeepRan(a.ranLocked, r.RanWhileLocked)
-			}
-			if err == nil && a.Touch != nil {
-				a.Touch.Cancel(nil) // a typed password won: close a Touch ID dialog still up
-			}
-			a.refresh()
-		})
-	}()
+	sameHub := a.whileHub()
+	ask(a, nil, func(h *hubapi.Client) (hubapi.UnlockReply, error) { return h.Unlock(context.Background(), pw) }, func(r hubapi.UnlockReply, err error) {
+		a.busy = false
+		if err != nil {
+			a.unlockErr = err.Error()
+		} else {
+			a.unlockErr, a.lockReason = "", ""
+		}
+		if err == nil && sameHub() {
+			a.ranLocked = model.KeepRan(a.ranLocked, r.RanWhileLocked)
+		}
+		if err == nil && a.Touch != nil {
+			a.Touch.Cancel(nil) // a typed password won: close a Touch ID dialog still up
+		}
+		a.refresh()
+	})
 }
 
 // lock relies on the locked notification to refresh: a second refresh
 // could re-add a host an autoAllow.off just dropped.
 func (a *App) lock() {
-	go func() {
-		err := a.hub().Lock(context.Background(), false)
-		a.Update(func() {
-			if err == nil {
-				a.unlockErr = ""
-			}
-		})
-	}()
+	a.tell(nil, func(h *hubapi.Client) error { return h.Lock(context.Background(), false) }, func(err error) {
+		if err == nil {
+			a.unlockErr = ""
+		}
+	})
 }
 
 func (a *App) stopAndLock() {
-	go func() {
-		err := a.hub().Lock(context.Background(), true)
-		a.Update(func() {
-			if err != nil {
-				a.unlockErr = "Could not stop auto-allow: " + err.Error()
-			} else {
-				a.unlockErr = ""
-			}
-			a.refresh()
-		})
-	}()
+	a.tell(nil, func(h *hubapi.Client) error { return h.Lock(context.Background(), true) }, func(err error) {
+		if err != nil {
+			a.unlockErr = "Could not stop auto-allow: " + err.Error()
+		} else {
+			a.unlockErr = ""
+		}
+		a.refresh()
+	})
 }
 
 func (a *App) createVault(pw string) {
@@ -427,18 +405,15 @@ func (a *App) createVault(pw string) {
 		return
 	}
 	a.busy, a.createErr = true, ""
-	go func() {
-		err := a.hub().CreateVault(context.Background(), pw)
-		a.Update(func() {
-			a.busy = false
-			if err != nil {
-				a.createErr = err.Error()
-			} else {
-				a.newPw, a.again = "", ""
-			}
-			a.refresh()
-		})
-	}()
+	a.tell(nil, func(h *hubapi.Client) error { return h.CreateVault(context.Background(), pw) }, func(err error) {
+		a.busy = false
+		if err != nil {
+			a.createErr = err.Error()
+		} else {
+			a.newPw, a.again = "", ""
+		}
+		a.refresh()
+	})
 }
 
 func (a *App) decide(id, outcome, reason string) {
@@ -452,16 +427,13 @@ func (a *App) answer(id string, send func(*hubapi.Client) error) {
 		return
 	}
 	a.itemBusy[id], a.itemErr[id] = true, ""
-	go func() {
-		err := send(a.hub())
-		a.Update(func() {
-			delete(a.itemBusy, id)
-			if err != nil {
-				a.itemErr[id] = err.Error()
-			}
-			a.prune()
-		})
-	}()
+	a.tell(nil, send, func(err error) {
+		delete(a.itemBusy, id)
+		if err != nil {
+			a.itemErr[id] = err.Error()
+		}
+		a.prune()
+	})
 }
 
 // prune drops per-request state of requests no longer shown. seen is
@@ -497,15 +469,12 @@ func (a *App) prune() {
 }
 
 func (a *App) denyAll() {
-	go func() {
-		err := a.hub().DenyAll(context.Background(), "denied all by user")
-		a.Update(func() {
-			a.denyAllErr = ""
-			if err != nil {
-				a.denyAllErr = err.Error()
-			}
-		})
-	}()
+	a.tell(nil, func(h *hubapi.Client) error { return h.DenyAll(context.Background(), "denied all by user") }, func(err error) {
+		a.denyAllErr = ""
+		if err != nil {
+			a.denyAllErr = err.Error()
+		}
+	})
 }
 
 func (a *App) stopAll() { a.setAuto(model.AutoHostNames(a.servers, a.Now()), "off", "stop") }
@@ -515,27 +484,21 @@ func (a *App) stopAll() { a.setAuto(model.AutoHostNames(a.servers, a.Now()), "of
 // failure shows in the alert row as "Could not <verb> auto-allow on …".
 // The reply is dropped if its hub stopped or the ready screen went.
 func (a *App) setAuto(names []string, mode, verb string) {
-	gen := a.hubGen
-	go func() {
-		var failed []string
-		var last string
+	ask(a, a.whileScreen(), func(h *hubapi.Client) (failed []string, last error) {
 		for _, n := range names {
-			if err := a.hub().SetAutoAllow(context.Background(), n, mode); err != nil {
-				failed, last = append(failed, n), err.Error()
+			if err := h.SetAutoAllow(context.Background(), n, mode); err != nil {
+				failed, last = append(failed, n), err
 			}
 		}
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
-			}
-			a.alert = ""
-			if len(failed) > 0 {
-				a.alert = fmt.Sprintf("Could not %s auto-allow on %s: %s", verb, strings.Join(failed, ", "), last)
-			}
-			a.reloadServers()
-			a.refresh()
-		})
-	}()
+		return failed, last
+	}, func(failed []string, last error) {
+		a.alert = ""
+		if len(failed) > 0 {
+			a.alert = fmt.Sprintf("Could not %s auto-allow on %s: %s", verb, strings.Join(failed, ", "), last)
+		}
+		a.reloadServers()
+		a.refresh()
+	})
 }
 
 // Build routes to the screen ScreenFor picks; Tasks 6-8 draw them.

@@ -25,13 +25,13 @@ type auditState struct {
 	list    model.AuditList
 	filters model.AuditFilters
 	query   hubapi.AuditQuery // the query the shown list was read with
-	gen     int               // bumped by every read and reset: replies to older ones are dropped
-	older   bool              // a Load older call is in flight
-	typedAt time.Time         // the search changed and was not read yet; zero when not
-	host    string            // the host select's label
-	hostNow string            // the label filters.Server was last set from
-	open    map[int]*bool     // the rows expanded, by seq
-	raw     map[int]*bool     // the rows showing Raw JSON, by seq
+	read    latest
+	older   bool          // a Load older call is in flight
+	typedAt time.Time     // the search changed and was not read yet; zero when not
+	host    string        // the host select's label
+	hostNow string        // the label filters.Server was last set from
+	open    map[int]*bool // the rows expanded, by seq
+	raw     map[int]*bool // the rows showing Raw JSON, by seq
 	ls      ui.ListState
 	atTop   bool // the list showed its first row in the last frame
 }
@@ -48,7 +48,7 @@ func (a *App) auditReset() {
 // auditDrop drops every read in flight and a search not read yet.
 func (a *App) auditDrop() {
 	v := &a.audit
-	v.gen++
+	v.read.drop()
 	v.older, v.typedAt = false, time.Time{}
 }
 
@@ -84,7 +84,6 @@ func (a *App) auditLoadOlder() {
 	if v.older || v.list.Status != "loaded" || v.list.Next == 0 {
 		return
 	}
-	v.gen++
 	v.older = true
 	q := v.query
 	q.Before = v.list.Next
@@ -93,23 +92,16 @@ func (a *App) auditLoadOlder() {
 
 func (a *App) auditRead(q hubapi.AuditQuery, older bool) {
 	v := &a.audit
-	gen, hubGen := v.gen, a.hubGen
-	go func() {
-		p, err := a.hub().AuditRead(context.Background(), q)
-		a.Update(func() {
-			if gen != v.gen || hubGen != a.hubGen {
-				return
-			}
-			if older {
-				v.older = false
-			}
-			if err != nil {
-				v.list = model.FailLoad(v.list, err.Error())
-				return
-			}
-			v.list = model.ApplyPage(v.list, p)
-		})
-	}()
+	ask(a, v.read.next(a.whileHub()), func(h *hubapi.Client) (hubapi.AuditPage, error) { return h.AuditRead(context.Background(), q) }, func(p hubapi.AuditPage, err error) {
+		if older {
+			v.older = false
+		}
+		if err != nil {
+			v.list = model.FailLoad(v.list, err.Error())
+			return
+		}
+		v.list = model.ApplyPage(v.list, p)
+	})
 }
 
 // auditChange applies a filter change and reads with it at once.

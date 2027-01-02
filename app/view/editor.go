@@ -58,10 +58,6 @@ func (a *App) openEditor(name string, focusForget bool) {
 // stop): a typed secret must not outlive it, and an unlock opens none again.
 func (a *App) dropDialogs() { a.endReveal(); a.dialogs = dialogs{} }
 
-// ready reports whether a host write's reply, sent while hub generation gen
-// ran, still applies: no hub stop since, and the ready screen shows (no lock).
-func (a *App) ready(gen int) bool { return gen == a.hubGen && a.screen == model.ScreenReady }
-
 // closeSheet drops the open sheet, and any typed secret with it, but not a
 // delete confirm a late save reply finds open. mygo restores no focus: the
 // active terminal gets it, else the host search.
@@ -140,33 +136,26 @@ func (a *App) saveHost() {
 	}
 	in, mode, cf, name := model.ToInput(ed.draft), ed.draft.AutoAllow, ed.confirm, ed.name
 	ed.busy, ed.err = true, ""
-	gen := a.hubGen
-	go func() {
-		err := a.hub().SaveServer(context.Background(), name, in, mode)
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
+	a.tell(a.whileScreen(), func(h *hubapi.Client) error { return h.SaveServer(context.Background(), name, in, mode) }, func(err error) {
+		ed.busy = false
+		if err != nil && !strings.HasPrefix(err.Error(), savedBut) {
+			if cf != nil && ed.confirm == cf {
+				cf.err = err.Error()
+			} else {
+				ed.err = err.Error()
 			}
-			ed.busy = false
-			if err != nil && !strings.HasPrefix(err.Error(), savedBut) {
-				if cf != nil && ed.confirm == cf {
-					cf.err = err.Error()
-				} else {
-					ed.err = err.Error()
-				}
-				return
-			}
-			if err != nil {
-				a.alert = "Saved, but auto-allow was not turned on: " + strings.TrimPrefix(err.Error(), savedBut)
-			}
-			a.reloadServers()
-			a.keysChanged()
-			a.reloadTunnels() // a renamed host's tunnels, or ended ones
-			if a.editor == ed {
-				a.closeSheet()
-			}
-		})
-	}()
+			return
+		}
+		if err != nil {
+			a.alert = "Saved, but auto-allow was not turned on: " + strings.TrimPrefix(err.Error(), savedBut)
+		}
+		a.reloadServers()
+		a.keysChanged()
+		a.reloadTunnels() // a renamed host's tunnels, or ended ones
+		if a.editor == ed {
+			a.closeSheet()
+		}
+	})
 }
 
 // buildEditor is the host editor sheet; Enter in a text field saves.
@@ -439,21 +428,14 @@ func (a *App) forgetKey() {
 	}
 	// The button comes back when the key is pinned again: never focus it then.
 	ed.busy, ed.err, ed.focusForget = true, "", false
-	gen := a.hubGen
-	go func() {
-		err := a.hub().ForgetHostKey(context.Background(), ed.name)
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
-			}
-			ed.busy = false
-			if err != nil {
-				ed.err = err.Error()
-				return
-			}
-			a.reloadServers()
-		})
-	}()
+	a.tell(a.whileScreen(), func(h *hubapi.Client) error { return h.ForgetHostKey(context.Background(), ed.name) }, func(err error) {
+		ed.busy = false
+		if err != nil {
+			ed.err = err.Error()
+			return
+		}
+		a.reloadServers()
+	})
 }
 
 // deleteState is the delete confirm for name, shown at at: its Delete
@@ -510,19 +492,12 @@ func (a *App) buildDeleteConfirm(c *ui.Context) {
 // the host list is read again either way. The reply is dropped if its hub
 // stopped or the ready screen went (a lock).
 func (a *App) deleteHost(name string) {
-	gen := a.hubGen
-	go func() {
-		err := a.hub().DeleteServer(context.Background(), name)
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
-			}
-			if err != nil {
-				a.alert = err.Error()
-			}
-			a.reloadServers()
-			a.keysChanged()
-			a.reloadTunnels()
-		})
-	}()
+	a.tell(a.whileScreen(), func(h *hubapi.Client) error { return h.DeleteServer(context.Background(), name) }, func(err error) {
+		if err != nil {
+			a.alert = err.Error()
+		}
+		a.reloadServers()
+		a.keysChanged()
+		a.reloadTunnels()
+	})
 }

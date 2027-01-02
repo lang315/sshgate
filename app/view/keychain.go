@@ -18,32 +18,27 @@ import (
 type keysState struct {
 	list            []hubapi.Key
 	loaded, loading bool
-	gen             int // bumped by every read and reset: replies to older ones are dropped
+	read            latest // the list's
 	err             string
 }
 
 // keysReset drops the list and every read in flight (the ready screen was
 // entered or left).
-func (a *App) keysReset() { a.keys = keysState{gen: a.keys.gen + 1} }
+func (a *App) keysReset() {
+	a.keys = keysState{read: a.keys.read}
+	a.keys.read.drop()
+}
 
 func (a *App) keysLoad() {
-	a.keys.gen++
 	a.keys.loading, a.keys.err = true, ""
-	gen, hubGen := a.keys.gen, a.hubGen
-	go func() {
-		l, err := a.hub().KeysList(context.Background())
-		a.Update(func() {
-			if gen != a.keys.gen || !a.ready(hubGen) {
-				return
-			}
-			a.keys.loading, a.keys.loaded = false, true
-			if err != nil {
-				a.keys.err = err.Error()
-				return
-			}
-			a.keys.list = l
-		})
-	}()
+	ask(a, a.keys.read.next(a.whileScreen()), func(h *hubapi.Client) ([]hubapi.Key, error) { return h.KeysList(context.Background()) }, func(l []hubapi.Key, err error) {
+		a.keys.loading, a.keys.loaded = false, true
+		if err != nil {
+			a.keys.err = err.Error()
+			return
+		}
+		a.keys.list = l
+	})
 }
 
 // keysEnsure reads the list unless it is loaded or loading. Call it from an
@@ -226,22 +221,15 @@ func (a *App) createKey(nk *newKeyState) {
 		return
 	}
 	nk.busy, nk.err = true, ""
-	gen := a.hubGen
-	go func() {
-		k, err := a.hub().KeysCreate(context.Background(), name)
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
-			}
-			nk.busy = false
-			if err != nil {
-				nk.err = err.Error()
-				return
-			}
-			nk.made = &k
-			a.keysLoad()
-		})
-	}()
+	ask(a, a.whileScreen(), func(h *hubapi.Client) (hubapi.Key, error) { return h.KeysCreate(context.Background(), name) }, func(k hubapi.Key, err error) {
+		nk.busy = false
+		if err != nil {
+			nk.err = err.Error()
+			return
+		}
+		nk.made = &k
+		a.keysLoad()
+	})
 }
 
 func (a *App) buildKeyDelete(c *ui.Context) {
@@ -282,19 +270,12 @@ func (a *App) buildKeyDelete(c *ui.Context) {
 }
 
 func (a *App) deleteKey(name string) {
-	gen := a.hubGen
-	go func() {
-		err := a.hub().KeysDelete(context.Background(), name)
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
-			}
-			if err != nil {
-				a.alert = err.Error()
-			}
-			a.keysLoad()
-		})
-	}()
+	a.tell(a.whileScreen(), func(h *hubapi.Client) error { return h.KeysDelete(context.Background(), name) }, func(err error) {
+		if err != nil {
+			a.alert = err.Error()
+		}
+		a.keysLoad()
+	})
 }
 
 // buildKeychainAuth is the editor's Keychain auth: a select of key names and

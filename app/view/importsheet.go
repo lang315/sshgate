@@ -32,26 +32,23 @@ func (a *App) openImport() {
 // still ready. A reply is dropped if its hub stopped, the ready screen went
 // (a lock), or its sheet closed.
 func (a *App) scanImport(rescan bool) {
-	imp, gen := a.imp, a.hubGen
+	imp := a.imp
 	imp.busy = true
-	go func() {
-		s, err := a.hub().ImportScan(context.Background())
-		a.Update(func() {
-			if !a.ready(gen) || a.imp != imp {
-				return
-			}
-			imp.busy = false
-			if err != nil {
-				imp.err = err.Error()
-				return
-			}
-			var prev map[string]bool
-			if rescan {
-				prev = imp.checked
-			}
-			imp.scan, imp.checked = &s, model.NextChecked(s.Candidates, prev)
-		})
-	}()
+	ask(a, a.whileScreen(), func(h *hubapi.Client) (hubapi.ImportScan, error) { return h.ImportScan(context.Background()) }, func(s hubapi.ImportScan, err error) {
+		if a.imp != imp {
+			return
+		}
+		imp.busy = false
+		if err != nil {
+			imp.err = err.Error()
+			return
+		}
+		var prev map[string]bool
+		if rescan {
+			prev = imp.checked
+		}
+		imp.scan, imp.checked = &s, model.NextChecked(s.Candidates, prev)
+	})
 }
 
 // importAliases are the checked rows that are ready, in the scan's order:
@@ -73,39 +70,33 @@ func (imp *importState) importAliases() []string {
 // or the ready screen went (a lock); it touches this sheet only, never an
 // editor or sheet opened since.
 func (a *App) applyImport() {
-	imp, gen := a.imp, a.hubGen
+	imp := a.imp
 	names := imp.importAliases()
 	if imp.busy || len(names) == 0 {
 		return
 	}
 	imp.busy, imp.err = true, ""
-	go func() {
-		r, err := a.hub().ImportApply(context.Background(), names)
-		a.Update(func() {
-			if !a.ready(gen) {
-				return
-			}
-			imp.busy = false
-			if err != nil {
-				imp.err = err.Error()
-				return
-			}
-			a.reloadServers()
-			if a.imp != imp {
-				return
-			}
-			if len(r.Skipped) == 0 {
-				a.closeSheet()
-				return
-			}
-			parts := make([]string, len(r.Skipped))
-			for i, s := range r.Skipped {
-				parts[i] = fmt.Sprintf("%s (%s)", s.Alias, s.Reason)
-			}
-			imp.err = "Not imported: " + strings.Join(parts, "; ")
-			a.scanImport(true)
-		})
-	}()
+	ask(a, a.whileScreen(), func(h *hubapi.Client) (hubapi.ImportResult, error) { return h.ImportApply(context.Background(), names) }, func(r hubapi.ImportResult, err error) {
+		imp.busy = false
+		if err != nil {
+			imp.err = err.Error()
+			return
+		}
+		a.reloadServers()
+		if a.imp != imp {
+			return
+		}
+		if len(r.Skipped) == 0 {
+			a.closeSheet()
+			return
+		}
+		parts := make([]string, len(r.Skipped))
+		for i, s := range r.Skipped {
+			parts[i] = fmt.Sprintf("%s (%s)", s.Alias, s.Reason)
+		}
+		imp.err = "Not imported: " + strings.Join(parts, "; ")
+		a.scanImport(true)
+	})
 }
 
 func (a *App) buildImport(c *ui.Context) {

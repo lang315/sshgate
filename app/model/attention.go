@@ -28,6 +28,9 @@ func NotificationText(r hubapi.Request) (title, body string) {
 	if r.Sudo {
 		title = "AI wants to run a command with sudo"
 	}
+	if r.Transfer != nil {
+		title = "AI wants to copy files"
+	}
 	if r.Secrets != nil {
 		title = "AI asks for secrets"
 	}
