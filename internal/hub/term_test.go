@@ -32,10 +32,12 @@ func startTermDoor(t *testing.T, h *Hub) (*rpc.Client, io.Writer, chan note) {
 	t.Helper()
 	uiR, hubW := io.Pipe()
 	hubR, uiW := io.Pipe()
-	go ServeUIDoor(context.Background(), h, hubR, hubW)
+	served := make(chan struct{})
+	go func() { defer close(served); ServeUIDoor(context.Background(), h, hubR, hubW) }()
 	notes := make(chan note, 1024)
 	c := rpc.NewClient(uiR, uiW, func(m string, p json.RawMessage) { notes <- note{m, p} })
-	t.Cleanup(func() { uiW.Close(); hubW.Close() })
+	// Wait for the door: what it ends as it closes reads vars the next test sets.
+	t.Cleanup(func() { uiW.Close(); hubW.Close(); <-served })
 	// The door sets its sinks before it serves, and a note sent in between is
 	// lost: an answer means it serves. status is not UI activity.
 	if err := c.Call(context.Background(), "status", nil, nil); err != nil {

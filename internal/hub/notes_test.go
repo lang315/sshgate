@@ -2,10 +2,14 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/lang315/sshgate/internal/broker"
 )
 
 // queued lists what waits in n.
@@ -86,6 +90,76 @@ func TestNotesFlush(t *testing.T) {
 	n.close() // the door is gone: nobody will write b
 	<-done
 	release <- struct{}{}
+}
+
+// An unlock drops a "locked" that a flush waits for: the flush must notice.
+func TestNotesUnlockWakesAFlush(t *testing.T) {
+	n := newNoteQueue(false)
+	n.lock("idle")
+	done := make(chan struct{})
+	go func() { n.flush(); close(done) }()
+	time.Sleep(20 * time.Millisecond) // let it wait; done early, the test still holds
+	n.unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("flush waits for a note that is gone")
+	}
+}
+
+// The cap is on what waits, not on what was ever sent.
+func TestNotesCapCountsOnlyWaitingCommands(t *testing.T) {
+	n := newNoteQueue(false)
+	sent := 0
+	go n.run(func(string, any) { sent++ })
+	defer n.close()
+	for range 3 * maxCommandNotes {
+		n.add("autoAllow.ran", nil)
+		n.flush()
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if sent != 3*maxCommandNotes {
+		t.Fatalf("%d of %d sent", sent, 3*maxCommandNotes)
+	}
+}
+
+// A request keeps its place in the broker until the app was told of it, so an
+// AI client cannot fill the hub's memory behind an app that stopped reading.
+func TestAStalledAppBoundsTheRequestsWaiting(t *testing.T) {
+	h, _ := newHub(t, &fakeExec{})
+	uiR, hubW := io.Pipe()
+	hubR, uiW := io.Pipe()
+	go ServeUIDoor(context.Background(), h, hubR, hubW)
+	t.Cleanup(func() { uiR.Close(); uiW.Close(); hubW.Close() })
+	waitAuditSink(t, h)
+	go io.WriteString(uiW, `{"jsonrpc":"2.0","id":1,"method":"hello"}`+"\n") // its reply is never read: the pipe is stuck
+	refused := 0
+	for range 20 {
+		done := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			_, err := h.Exec(ctx, ExecRequest{Client: "c", Server: "vis", Command: "id"})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, broker.ErrTooManyPending) {
+				t.Fatalf("a request ended untold: %v", err)
+			}
+			refused++
+		case <-time.After(200 * time.Millisecond): // cancelled long ago, and still in its place
+		}
+	}
+	if refused != 15 {
+		t.Fatalf("%d of 20 refused, want all but the broker's 5", refused)
+	}
+	h.notes.Load().mu.Lock()
+	defer h.notes.Load().mu.Unlock()
+	if n := len(h.notes.Load().q); n > 6 {
+		t.Fatalf("%d notes wait", n)
+	}
 }
 
 // A reader that stopped reading holds up no lock and no grant change, and

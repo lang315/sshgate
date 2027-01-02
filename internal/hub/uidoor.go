@@ -94,6 +94,9 @@ func ServeUIDoor(ctx context.Context, h *Hub, r io.Reader, w io.Writer) error {
 		case "decided":
 			notes.add("decided", map[string]any{"request": e.Request, "decision": e.Decision})
 		}
+		// Wait, as the broker expects: a request keeps its slot until the app
+		// was told, so a stalled app leaves at most the broker's few waiting.
+		notes.flush()
 	})
 	defer release()
 	// req registers a request that counts as UI activity for the idle

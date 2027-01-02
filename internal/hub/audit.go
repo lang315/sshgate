@@ -12,8 +12,11 @@ import (
 // auditAppended is the audit log's OnAppend callback. It runs on whichever
 // goroutine wrote the record, sometimes with h.mu held (CreateVault,
 // SaveServer, SetAutoAllow, a grant ending), so it takes no hub lock and never
-// waits on the pipe: the note queue sees to both.
+// waits on the pipe. Nothing is sent while locked.
 func (h *Hub) auditAppended(seq int, line json.RawMessage) {
+	if !h.unlocked.Load() {
+		return
+	}
 	h.note("audit.appended", map[string]any{"seq": seq, "record": line})
 }
 

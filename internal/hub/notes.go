@@ -10,8 +10,9 @@ import (
 // are never dropped.
 const maxCommandNotes = 256
 
-// commandNote reports whether method's notes carry commands: they go only to
-// an unlocked UI.
+// commandNote reports whether method's notes tell of commands that ran: they
+// go only to an unlocked UI. An approval request (pending, decided) shows its
+// command under a lock too, since it can still be denied.
 func commandNote(method string) bool {
 	return method == "audit.appended" || method == "autoAllow.ran"
 }
@@ -25,7 +26,7 @@ type queuedNote struct {
 // noteQueue carries the hub's notes to the UI door in the order they were
 // added. Adding never waits on the door's pipe, so the hub adds a note while
 // it holds h.mu, in the same section as the change the note tells about, and
-// the app learns of changes in the order they happened. No command note is
+// the app learns of changes in the order they happened. No commandNote is
 // written after a lock: lock drops the ones still waiting and refuses new ones
 // until unlock.
 type noteQueue struct {
@@ -82,6 +83,7 @@ func (n *noteQueue) unlock() {
 	defer n.mu.Unlock()
 	n.locked = false
 	n.q = slices.DeleteFunc(n.q, func(m queuedNote) bool { return m.method == "locked" })
+	n.change.Broadcast() // a flush may wait for what was just dropped
 }
 
 // run writes the notes with send until close.
@@ -109,9 +111,8 @@ func (n *noteQueue) run(send func(method string, params any)) {
 	}
 }
 
-// flush waits until every note added so far is written or dropped. The door
-// calls it before it answers a request, so the app hears what the request
-// caused before its reply.
+// flush waits until every note added so far is written or dropped. Never call
+// it with h.mu held: a stalled app would hold up the hub.
 func (n *noteQueue) flush() {
 	n.mu.Lock()
 	defer n.mu.Unlock()

@@ -198,8 +198,8 @@ func TestAuditAppendedNotWhileLocked(t *testing.T) {
 	}
 }
 
-// A UI door whose output nobody reads must not hold up writers (the sink only
-// queues) nor the idle lock.
+// A UI door whose output nobody reads must not hold up writers (notes only
+// queue) nor the idle lock.
 func TestAuditAppendedNeverBlocksUnderHubLock(t *testing.T) {
 	h, _ := newHub(t, &fakeExec{})
 	uiR, hubW := io.Pipe()
@@ -224,13 +224,15 @@ func TestAuditAppendedNeverBlocksUnderHubLock(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("audit writes blocked on an unread UI door")
 	}
-	go h.lockIfIdle(0) // its "locked" notification may block on the pipe; the key must already be gone
-	deadline := time.Now().Add(10 * time.Second)
-	for !h.Locked() {
-		if time.Now().After(deadline) {
-			t.Fatal("idle lock did not zero the key")
-		}
-		time.Sleep(10 * time.Millisecond)
+	locked := make(chan struct{})
+	go func() { h.lockIfIdle(0); close(locked) }()
+	select {
+	case <-locked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the idle lock waits for the unread UI door")
+	}
+	if !h.Locked() {
+		t.Fatal("the idle lock did not zero the key")
 	}
 }
 
@@ -321,7 +323,7 @@ func TestAuditAppendedNothingWhileLocked(t *testing.T) {
 				t.Fatalf("iteration %d: no locked notification", i)
 			}
 		}
-		// Each reply goes through the writer the drain would use; stay locked.
+		// Each reply goes through the writer the note queue uses; stay locked.
 		for k := 0; k < 20; k++ {
 			if err := c.Call(ctx, "hello", nil, nil); err != nil {
 				t.Fatal(err)

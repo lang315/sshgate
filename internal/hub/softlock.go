@@ -31,8 +31,9 @@ func (h *Hub) grantNamesLocked() []string {
 // audit record.
 func (h *Hub) enterSoftLocked(now time.Time, reason string) {
 	h.autoKey, h.deps.MasterKey, h.softLockedAt = h.deps.MasterKey, nil, now
-	h.setLockedLocked(reason)
+	h.unlocked.Store(false)
 	h.auditConfig(broker.ConfigRecord{Action: "softLock", Servers: h.grantNamesLocked(), Reason: reason})
+	h.setLockedLocked(reason)
 }
 
 // resolveAutoLocked resolves name for the auto path, with h.mu held. Under
