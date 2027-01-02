@@ -7,7 +7,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/lang315/sshgate/internal/broker"
 	"github.com/lang315/sshgate/internal/config"
@@ -66,44 +65,30 @@ func (h *Hub) OpenPorts(ctx context.Context, r OpenPortsRequest) error {
 		h.auditTunnel(rec)
 		return aiErr
 	}
-	submitted := time.Now()
-	d, err := h.broker.Submit(ctx, broker.Request{Client: r.Client, Server: r.Server, Target: target(dc), Description: r.Description,
-		Command: "open ports " + strings.Join(r.Ports, ", "), Ports: &broker.Ports{Dir: r.Dir, Ports: ports}})
+	var turnDone func()
+	var cuts int
+	ap, err := h.approve(ctx, ask{dc: dc, expired: ErrExpired,
+		req: broker.Request{Client: r.Client, Server: r.Server, Target: target(dc), Description: r.Description,
+			Command: "open ports " + strings.Join(r.Ports, ", "), Ports: &broker.Ports{Dir: r.Dir, Ports: ports}},
+		prepare: func() (err error) {
+			if turnDone, err = h.tunnels.openTurn(ctx, r.Server); err == nil {
+				cuts = h.tunnels.cutsOf(r.Server, r.Dir) // before the server is read again: a later edit shows
+			}
+			return err
+		},
+		audit: func(outcome, reason string, waitMs int64) {
+			rec.Outcome, rec.Reason, rec.WaitMs = outcome, reason, waitMs
+			h.auditTunnel(rec)
+		}})
+	if turnDone != nil {
+		defer turnDone()
+	}
 	if err != nil {
-		return err // ErrTooManyPending, or ctx.Err() when withdrawn
+		return err
 	}
-	rec.WaitMs = time.Since(submitted).Milliseconds()
-	switch d.Outcome {
-	case broker.Allowed: // the only outcome that opens anything
-	case broker.Expired:
-		return end(string(broker.Expired), "", ErrExpired)
-	case broker.Denied:
-		return end(string(broker.Denied), d.Reason, &DeniedError{Reason: d.Reason})
-	default: // the broker refuses anything else
-		return end("error", "unexpected decision", errors.New("unexpected decision"))
-	}
-
-	h.mu.Lock()
-	h.running++
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		h.running--
-		h.mu.Unlock()
-	}()
-	done, err = h.tunnels.openTurn(ctx, r.Server)
-	if err != nil {
-		return end(string(broker.ApprovedButCancelled), "", err)
-	}
-	defer done()
-	cuts := h.tunnels.cutsOf(r.Server, r.Dir) // before the resolve: a later edit shows
-	dc2, err := h.resolveForAI(r.Server)
-	if err != nil {
-		return end("error", detail(err), err)
-	}
-	if target(dc2) != target(dc) || dc2.HostKey != dc.HostKey {
-		return end("error", fmt.Sprintf("server changed: approved %s %s, now %s %s", target(dc), dc.HostKey, target(dc2), dc2.HostKey), ErrServerChanged)
-	}
+	defer ap.release()
+	red = ap.red
+	rec.WaitMs, rec.Description = ap.waitMs, red.Redact(r.Description)
 
 	// Ports the Stack no longer wants go first: a new one may reuse the local port.
 	kept := map[config.PortForward]bool{}
@@ -126,7 +111,7 @@ func (h *Hub) OpenPorts(ctx context.Context, r OpenPortsRequest) error {
 			continue
 		}
 		def := config.Tunnel{ID: newTunnelID(), Kind: "local", ListenPort: p.Local, TargetHost: "127.0.0.1", TargetPort: p.Remote}
-		err := h.startTunnel(r.Server, def, r.Dir, cuts, dc2)
+		err := h.startTunnel(r.Server, def, r.Dir, cuts, ap.dc)
 		h.tunnels.mu.Lock()
 		lt := h.tunnels.live[tunnelKey(r.Server, def.ID)]
 		h.tunnels.mu.Unlock()
