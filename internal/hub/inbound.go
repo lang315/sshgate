@@ -271,31 +271,25 @@ func (h *Hub) ListInbound() (inboundList, error) {
 	return out, nil
 }
 
-// writeInbound holds h.mu across the store write, the file render and the
-// reload, so they serialize with every other writer. fn returns the audit
+// writeInbound holds h.mu across the store write, the reload and the
+// file render, so they serialize with every other writer. fn returns the audit
 // record. A render failure after a good write is reported with the
 // "saved, but" prefix; the write stands.
 func (h *Hub) writeInbound(fn func(f *config.File) (broker.ConfigRecord, error)) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	mk, err := h.writeKeyLocked()
-	if err != nil {
-		return err
-	}
-	defer clear(mk)
 	var rec broker.ConfigRecord
 	var devs []config.InboundDevice
-	err = config.Update(h.o.StorePath, mk, func(f *config.File) (err error) {
+	written, reloadErr := h.writeVaultLocked(func(f *config.File, _ []byte) (err error) {
 		if rec, err = fn(f); err == nil {
 			devs = f.Inbound
 		}
 		return err
 	})
-	if err != nil {
-		return err
+	if !written {
+		return reloadErr
 	}
 	renderErr := h.renderInboundLocked(devs)
-	reloadErr := h.reloadLocked()
 	h.auditConfig(rec)
 	if renderErr != nil {
 		return fmt.Errorf("saved, but authorized_keys was not updated: %w", renderErr)

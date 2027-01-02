@@ -81,20 +81,15 @@ func (h *Hub) CreateKey(ctx context.Context, name string) (createdKey, error) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	mk, err := h.writeKeyLocked() // the lock state may have changed meanwhile
-	if err != nil {
-		return createdKey{}, err
-	}
-	defer clear(mk)
 	now := time.Now()
 	// A lost race returns ErrKeyExists; the Secure Enclave key made above is dropped: it cannot be used without its blob.
-	err = config.Update(h.o.StorePath, mk, func(f *config.File) error {
+	written, err := h.writeVaultLocked(func(f *config.File, mk []byte) error {
 		return config.AddKey(f, mk, name, pubLine, blob, now)
 	})
-	if err != nil {
+	if !written {
 		return createdKey{}, err
 	}
-	_ = h.reloadLocked() // the write stands: a failed reload only sets storeError (status), and a retry would find the name taken
+	// The write stands: a failed reload only sets storeError (status), and a retry would find the name taken.
 	h.auditConfig(broker.ConfigRecord{Action: "keyCreate", Key: name})
 	return createdKey{Name: name, Type: "se-p256", PublicKey: pubLine, Created: now.UTC().Format(time.RFC3339)}, nil
 }
@@ -103,15 +98,9 @@ func (h *Hub) CreateKey(ctx context.Context, name string) (createdKey, error) {
 func (h *Hub) DeleteKey(name string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	mk, err := h.writeKeyLocked()
-	if err != nil {
-		return err
+	written, err := h.writeVaultLocked(func(f *config.File, _ []byte) error { return config.DeleteKey(f, name) })
+	if written {
+		h.auditConfig(broker.ConfigRecord{Action: "keyDelete", Key: name})
 	}
-	defer clear(mk)
-	if err := config.Update(h.o.StorePath, mk, func(f *config.File) error { return config.DeleteKey(f, name) }); err != nil {
-		return err
-	}
-	reloadErr := h.reloadLocked()
-	h.auditConfig(broker.ConfigRecord{Action: "keyDelete", Key: name})
-	return reloadErr
+	return err
 }
