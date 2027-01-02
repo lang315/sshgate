@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 )
 
 // Limit is one soft-lock limit: the hub's value and the Settings label.
@@ -58,13 +57,9 @@ func SettingsChangeKey(chosen string, hosts []string, err string, touchOn bool) 
 
 // SaveAllowed is Settings' Save: something changed (the limit, per change,
 // or Touch ID, per touch: "same", "on" or "off"), Touch ID being turned on
-// has a master password, nothing is in flight, and AllowDelay has passed
-// since the dialog opened or its content last changed.
-func SaveAllowed(change, touch, password string, busy bool, changedAt, now time.Time) bool {
-	if busy || (change == "same" && touch == "same") || (touch == "on" && password == "") {
-		return false
-	}
-	return TrustEnabled(changedAt, now)
+// has a master password, and nothing is in flight.
+func SaveAllowed(change, touch, password string, busy bool) bool {
+	return !busy && (change != "same" || touch != "same") && (touch != "on" || password != "")
 }
 
 // LimitText is the Auto-allow dialog's paragraph for a forever grant, from

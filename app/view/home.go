@@ -23,7 +23,7 @@ func capFirst(s string) string {
 
 func (a *App) buildReady(c *ui.Context) {
 	if !a.aiOpen {
-		a.col.mounted, a.col.seen, a.col.fading, a.pausedCol, a.aiFaded, a.aiFading = false, nil, nil, nil, false, false
+		a.col.mounted, a.col.seen, a.col.fading, a.aiFaded, a.aiFading = false, nil, nil, false, false
 	}
 	now := a.Now()
 	autoN := len(model.AutoHostNames(a.servers, now))
@@ -66,22 +66,18 @@ func (a *App) buildReady(c *ui.Context) {
 					})
 				}
 				if t, ok := a.tabs.Get(a.tabs.Active); ok {
-					a.pausedHome = nil
 					a.buildTab(c, t)
 					return
 				}
 				if a.tabs.Active == model.KeychainTab {
-					a.pausedHome = nil
 					a.fadeView(c, "keychain", a.buildKeychain)
 					return
 				}
 				if a.tabs.Active == model.InboundTab {
-					a.pausedHome = nil
 					a.fadeView(c, "inbound", a.buildInbound)
 					return
 				}
 				if a.tabs.Active == model.AuditTab {
-					a.pausedHome = nil
 					a.fadeView(c, "audit", a.buildAudit)
 					return
 				}

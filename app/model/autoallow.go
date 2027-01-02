@@ -188,12 +188,6 @@ func RanLockedText(ran []hubapi.RanLocked) string {
 	return fmt.Sprintf("While the app was locked the AI ran %d command%s on %s. See the Audit tab.", n, plural(n), strings.Join(names, ", "))
 }
 
-// EnableAllowed is the Auto-allow dialog's Enable: never on a refused host,
-// and only AllowDelay after the dialog opened or its content last changed.
-func EnableAllowed(refused string, changedAt, now time.Time) bool {
-	return refused == "" && TrustEnabled(changedAt, now)
-}
-
 // DialogChangeKey is what restarts Enable's delay when it changes: the
 // mode, the warnings, the sudo sentence, the root check's state (pending,
 // failed or its answer), an error line and the running remote tunnels

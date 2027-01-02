@@ -228,67 +228,22 @@ func (h *Hub) Transfer(ctx context.Context, r TransferRequest) (TransferResponse
 
 	req := broker.Request{Client: r.Client, Server: r.Server, Target: target(dc), Command: transferSummary(r), Description: r.Description, TimeoutSec: timeout,
 		Transfer: &broker.Transfer{Op: string(r.Op), Root: r.Root, Local: r.Local, Remote: r.Remote, Overwrite: r.Overwrite}}
-	submitted := time.Now()
-	d, err := h.broker.Submit(ctx, req)
+	ap, err := h.approve(ctx, ask{req: req, dc: dc, expired: ErrExpired,
+		audit: func(outcome, reason string, waitMs int64) {
+			base.Outcome, base.Reason, base.WaitMs = outcome, reason, waitMs
+			h.auditFile(base)
+		}})
 	if err != nil {
-		return TransferResponse{}, err // ErrTooManyPending, or ctx.Err() when withdrawn
-	}
-	base.WaitMs = time.Since(submitted).Milliseconds()
-	switch d.Outcome {
-	case broker.Expired:
-		base.Outcome = string(broker.Expired)
-		h.auditFile(base)
-		return TransferResponse{}, ErrExpired
-	case broker.Denied:
-		base.Outcome, base.Reason = string(broker.Denied), d.Reason
-		h.auditFile(base)
-		return TransferResponse{}, &DeniedError{Reason: d.Reason}
-	case broker.SentToTab: // Decide refuses it; the hub fails closed anyway
-		base.Outcome, base.Reason = "error", broker.ErrSendToTabTransfer.Error()
-		h.auditFile(base)
-		return TransferResponse{}, broker.ErrSendToTabTransfer
-	case broker.Allowed: // the only outcome that runs
-	default:
-		base.Outcome, base.Reason = "error", "unexpected decision"
-		h.auditFile(base)
-		return TransferResponse{}, errors.New("unexpected decision")
-	}
-
-	h.mu.Lock()
-	h.running++
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		h.running--
-		h.mu.Unlock()
-	}()
-	if ctx.Err() != nil {
-		base.Outcome = string(broker.ApprovedButCancelled)
-		h.auditFile(base)
-		return TransferResponse{}, ctx.Err()
-	}
-	dc2, err := h.resolveForAI(r.Server)
-	if err != nil {
-		base.Outcome, base.Reason = "error", red.Redact(detail(err))
-		h.auditFile(base)
-		fmt.Fprintf(os.Stderr, "hub: resolve %q: %s\n", r.Server, base.Reason)
 		return TransferResponse{}, err
 	}
-	if target(dc2) != target(dc) || dc2.HostKey != dc.HostKey {
-		base.Outcome = "error"
-		base.Reason = fmt.Sprintf("server changed: approved %s %s, now %s %s", target(dc), dc.HostKey, target(dc2), dc2.HostKey)
-		h.auditFile(base)
-		return TransferResponse{}, ErrServerChanged
-	}
-	if dc2.SuPassword != "" { // saved during the wait
+	defer ap.release()
+	base.WaitMs, base.Description = ap.waitMs, ap.red.Redact(r.Description)
+	if ap.dc.SuPassword != "" { // saved during the wait
 		base.Outcome, base.Reason = "error", ErrTransferSu.Error()
 		h.auditFile(base)
 		return TransferResponse{}, ErrTransferSu
 	}
-	// Secrets may have changed on a reload during the wait; mask both sets.
-	red = redactorFor(dc, dc2)
-	base.Description = red.Redact(r.Description)
-	return h.runTransfer(ctx, r, dc2, timeout, base, red)
+	return h.runTransfer(ctx, r, ap.dc, timeout, base, ap.red)
 }
 
 // aiTransfer lets a server change stop a running AI transfer (jobSet).

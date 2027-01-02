@@ -73,12 +73,6 @@ type newKeyState struct {
 	made *hubapi.Key
 }
 
-// keyDelState is the delete confirm for a key, shown at at.
-type keyDelState struct {
-	name string
-	at   time.Time
-}
-
 func keyDate(s string) string {
 	if t, err := time.Parse(time.RFC3339, s); err == nil {
 		return t.Local().Format("2 Jan 2006")
@@ -148,7 +142,7 @@ func (a *App) buildKeyCard(c *ui.Context, p tokens, k hubapi.Key) {
 				del.Tooltip("In use by " + model.DisplayText(strings.Join(k.UsedBy, ", ")) + ". Remove the key from those hosts first.")
 			}
 			if del.Clicked() {
-				a.keyDel = &keyDelState{name: k.Name, at: a.Now()}
+				a.keyDel = &deleteState{name: k.Name}
 			}
 		})
 	})
@@ -237,29 +231,7 @@ func (a *App) buildKeyDelete(c *ui.Context) {
 	if del == nil {
 		return
 	}
-	now := a.Now()
-	ok := model.TrustEnabled(del.at, now)
-	if !ok {
-		c.After(del.at.Add(model.AllowDelay).Sub(now))
-	}
-	answer := 0 // 1 delete, 2 cancel
-	open := true
-	m := modal(c.Key("keydel-"+del.name), &open, func() {
-		ui.Column(c).Width(420).Gap(12).Children(func() {
-			ui.Text(c, "Delete key "+model.DisplayText(del.name)+"? It cannot be recovered: servers that trust its public key will no longer accept it.")
-			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if ui.PrimaryButton(c, "Cancel").AutoFocus().Clicked() {
-					answer = 2
-				}
-				if decisionButton(c, "Delete key", "Delete key", ok, toneDangerFill) && model.TrustEnabled(del.at, a.Now()) {
-					answer = 1
-				}
-			})
-		})
-	}).Label("Confirm delete key")
-	if m.Dismissed() {
-		answer = 2
-	}
+	answer := a.confirmDelete(c, del, "Confirm delete key", "Delete key "+model.DisplayText(del.name)+"? It cannot be recovered: servers that trust its public key will no longer accept it.", "Delete key")
 	if answer == 0 {
 		return
 	}

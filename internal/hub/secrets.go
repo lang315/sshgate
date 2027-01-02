@@ -107,52 +107,25 @@ func (h *Hub) RequestSecrets(ctx context.Context, r SecretsRequest) (files.EnvRe
 		return none, aiErr
 	}
 
-	submitted := time.Now()
-	d, err := h.broker.Submit(ctx, broker.Request{Client: r.Client, Server: r.Server, Target: target(dc), Description: r.Description,
-		Command: fmt.Sprintf("write %d secret(s) to %s", len(r.Keys), r.Path), TimeoutSec: int(secretsWriteTimeout / time.Second),
-		Secrets: &broker.Secrets{Path: r.Path, Keys: r.Keys}, Expiry: secretsExpiry})
+	ap, err := h.approve(ctx, ask{dc: dc, expired: ErrSecretsExpired,
+		req: broker.Request{Client: r.Client, Server: r.Server, Target: target(dc), Description: r.Description,
+			Command: fmt.Sprintf("write %d secret(s) to %s", len(r.Keys), r.Path), TimeoutSec: int(secretsWriteTimeout / time.Second),
+			Secrets: &broker.Secrets{Path: r.Path, Keys: r.Keys}, Expiry: secretsExpiry},
+		audit: func(outcome, reason string, waitMs int64) {
+			base.Outcome, base.Reason, base.WaitMs = outcome, reason, waitMs
+			h.auditFile(base)
+		}})
 	if err != nil {
-		return none, err // ErrTooManyPending, or ctx.Err() when withdrawn
+		return none, err
 	}
-	base.WaitMs = time.Since(submitted).Milliseconds()
-	switch d.Outcome {
-	case broker.Allowed: // the only outcome that writes
-	case broker.Expired:
-		return fail(string(broker.Expired), "", ErrSecretsExpired)
-	case broker.Denied:
-		base.Outcome, base.Reason = string(broker.Denied), d.Reason
-		h.auditFile(base)
-		return none, &DeniedError{Reason: d.Reason}
-	default: // the broker refuses anything else
-		return fail("error", "unexpected decision", errors.New("unexpected decision"))
-	}
-
-	h.mu.Lock()
-	h.running++
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		h.running--
-		h.mu.Unlock()
-	}()
-	if ctx.Err() != nil {
-		return fail(string(broker.ApprovedButCancelled), "", ctx.Err())
-	}
-	dc2, err := h.resolveForAI(r.Server)
-	if err != nil {
-		return fail("error", detail(err), err)
-	}
-	if target(dc2) != target(dc) || dc2.HostKey != dc.HostKey {
-		return fail("error", fmt.Sprintf("server changed: approved %s %s, now %s %s", target(dc), dc.HostKey, target(dc2), dc2.HostKey), ErrServerChanged)
-	}
-	if dc2.SuPassword != "" { // saved during the wait
+	defer ap.release()
+	red = ap.red
+	base.WaitMs, base.Description = ap.waitMs, red.Redact(r.Description)
+	if ap.dc.SuPassword != "" { // saved during the wait
 		return fail("error", ErrSecretsSu.Error(), ErrSecretsSu)
 	}
-	// Secrets may have changed on a reload during the wait; mask both sets.
-	red = redactorFor(dc, dc2)
-	base.Description = red.Redact(r.Description)
 
-	res, outcome, reason, err := h.writeSecrets(ctx, r, dc2, d.Values)
+	res, outcome, reason, err := h.writeSecrets(ctx, r, ap.dc, ap.values)
 	if err != nil {
 		return fail(outcome, reason, err)
 	}

@@ -31,8 +31,8 @@ type filesTab struct {
 	selection                ui.Selection[string]
 	sort                     ui.SortOrder
 	name                     *nameDialog
-	jobs                     []*fileJob         // in start order, done ones until dismissed
-	confirm                  *model.ListChanges // the shown job dialog's delay; nil while none shows
+	jobs                     []*fileJob // in start order, done ones until dismissed
+	confirm                  delay      // the shown job dialog's
 }
 
 // nameDialog is New folder or Rename. folder is the folder shown when it
