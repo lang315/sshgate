@@ -48,6 +48,9 @@ type Server struct {
 	live               map[*ssh.ServerConn]bool
 	refuseAuth         bool           // every login is refused
 	authTries          int            // logins refused by refuseAuth
+	hangUp             bool           // a refused login also closes its connection
+	silent             bool           // accept and never answer
+	Silenced           chan struct{}  // gets a value when a connection arrives while silent
 	sftpRefuseFrom     int            // 0: off; else requests numbered above sftpRefuseFrom-1 are refused
 	sftpStallFrom      int            // 0: off; else requests numbered above sftpStallFrom-1 are stalled
 	sftpDeny           []string       // FileCmd methods refused with permission denied (see DenySFTP)
@@ -64,7 +67,7 @@ func Listen() (*Server, func(), error) {
 		return nil, nil, err
 	}
 	s := &Server{Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port,
-		Execs: make(chan string, 16), Release: make(chan struct{}), done: make(chan struct{})}
+		Execs: make(chan string, 16), Release: make(chan struct{}), done: make(chan struct{}), Silenced: make(chan struct{}, 1)}
 	if err := s.rotate(); err != nil {
 		ln.Close()
 		return nil, nil, err
@@ -87,9 +90,17 @@ func Listen() (*Server, func(), error) {
 				return
 			}
 			s.mu.Lock()
-			cfg := s.cfg
+			cfg, silent := *s.cfg, s.silent
 			s.mu.Unlock()
-			go s.serveConn(nc, cfg)
+			if silent {
+				go func() { <-s.done; nc.Close() }()
+				select {
+				case s.Silenced <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			go s.serveConn(nc, &cfg)
 		}
 	}()
 	return s, stop, nil
@@ -118,10 +129,7 @@ func (s *Server) rotate() error {
 	if err != nil {
 		return err
 	}
-	cfg := &ssh.ServerConfig{
-		PasswordCallback:  func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, s.login() },
-		PublicKeyCallback: func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) { return nil, s.login() },
-	}
+	cfg := &ssh.ServerConfig{} // serveConn adds the login callbacks
 	cfg.AddHostKey(signer)
 	s.mu.Lock()
 	s.cfg = cfg
@@ -249,19 +257,30 @@ func (s *Server) DropConns() {
 func (s *Server) RefuseAuth()    { s.mu.Lock(); s.refuseAuth = true; s.mu.Unlock() }
 func (s *Server) AuthTries() int { s.mu.Lock(); defer s.mu.Unlock(); return s.authTries }
 
-func (s *Server) login() error {
+// HangUpOnAuth makes every later login close its connection with no answer.
+func (s *Server) HangUpOnAuth() { s.mu.Lock(); s.refuseAuth, s.hangUp = true, true; s.mu.Unlock() }
+
+// Silence makes the server accept connections and never answer on them.
+func (s *Server) Silence() { s.mu.Lock(); s.silent = true; s.mu.Unlock() }
+
+func (s *Server) login(conn net.Conn) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.refuseAuth {
-		s.authTries++
-		return errors.New("refused")
+	if !s.refuseAuth {
+		return nil
 	}
-	return nil
+	s.authTries++
+	if s.hangUp {
+		conn.Close()
+	}
+	return errors.New("refused")
 }
 
 func (s *Server) sftpLiveAdd(n int) { s.mu.Lock(); s.sftpLive += n; s.mu.Unlock() }
 
 func (s *Server) serveConn(nc net.Conn, cfg *ssh.ServerConfig) {
+	cfg.PasswordCallback = func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, s.login(nc) }
+	cfg.PublicKeyCallback = func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) { return nil, s.login(nc) }
 	conn, chans, reqs, err := ssh.NewServerConn(nc, cfg)
 	if err != nil {
 		nc.Close()

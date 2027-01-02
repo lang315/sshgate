@@ -47,6 +47,10 @@ type Manager struct {
 	sftp   *sftpConn     // shared SFTP client; see sftp.go
 	kaStop chan struct{} // non-nil while a keepalive goroutine runs
 	suBusy chan struct{} // holds one token while a command uses the su shell; a channel, so waiting for it can be cancelled
+
+	// A dial holds mu, so Close cancels it instead of waiting for it.
+	cancelDial atomic.Pointer[context.CancelFunc]
+	closing    atomic.Int32
 }
 
 type suShell struct {
@@ -97,7 +101,19 @@ func (w *wrongMacSigner) Sign(r io.Reader, data []byte) (*ssh.Signature, error) 
 	return sig, err
 }
 
-func (m *Manager) authMethods() ([]ssh.AuthMethod, *wrongMacSigner, error) {
+// LoginError is a handshake that failed after a credential went out: the
+// server refused the login, or hung up on it. Repeating it could lock the
+// account.
+type LoginError struct{ err error }
+
+func (e *LoginError) Error() string { return e.err.Error() }
+func (e *LoginError) Unwrap() error { return e.err }
+
+// authMethods calls offered whenever the handshake takes a credential.
+func (m *Manager) authMethods(offered func()) ([]ssh.AuthMethod, *wrongMacSigner, error) {
+	publicKeys := func(s ssh.Signer) []ssh.AuthMethod {
+		return []ssh.AuthMethod{ssh.PublicKeysCallback(func() ([]ssh.Signer, error) { offered(); return []ssh.Signer{s}, nil })}
+	}
 	switch m.cfg.Auth {
 	case "keychain":
 		if m.cfg.KeyHelper == "" {
@@ -108,7 +124,7 @@ func (m *Manager) authMethods() ([]ssh.AuthMethod, *wrongMacSigner, error) {
 			return nil, nil, errSEKeyBadPublic
 		}
 		w := &wrongMacSigner{Signer: sekey.NewSigner(m.cfg.KeyHelper, m.cfg.SEKeyBlob, pub)}
-		return []ssh.AuthMethod{ssh.PublicKeys(w)}, w, nil
+		return publicKeys(w), w, nil
 	case "agent":
 		sock := os.Getenv("SSH_AUTH_SOCK")
 		if sock == "" {
@@ -118,7 +134,7 @@ func (m *Manager) authMethods() ([]ssh.AuthMethod, *wrongMacSigner, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return []ssh.AuthMethod{ssh.PublicKeysCallback(agent.NewClient(conn).Signers)}, nil, nil
+		return []ssh.AuthMethod{ssh.PublicKeysCallback(func() ([]ssh.Signer, error) { offered(); return agent.NewClient(conn).Signers() })}, nil, nil
 	case "key":
 		var signer ssh.Signer
 		var err error
@@ -130,9 +146,9 @@ func (m *Manager) authMethods() ([]ssh.AuthMethod, *wrongMacSigner, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil, nil
+		return publicKeys(signer), nil, nil
 	default:
-		return []ssh.AuthMethod{ssh.Password(m.cfg.Password)}, nil, nil
+		return []ssh.AuthMethod{ssh.PasswordCallback(func() (string, error) { offered(); return m.cfg.Password, nil })}, nil, nil
 	}
 }
 
@@ -140,7 +156,8 @@ func (m *Manager) ensure() error {
 	if m.client != nil {
 		return nil
 	}
-	auth, seSigner, err := m.authMethods()
+	login := false // the handshake runs on this goroutine
+	auth, seSigner, err := m.authMethods(func() { login = true })
 	if err != nil {
 		return err
 	}
@@ -153,16 +170,18 @@ func (m *Manager) ensure() error {
 		Auth:              auth,
 		HostKeyCallback:   HostKeyCallback(*m.pin.Load(), m.cfg.Insecure, learn),
 		HostKeyAlgorithms: hostKeyAlgorithms(m.cfg.HostKeyAlgo),
-		Timeout:           30 * time.Second,
 	}
 	addr := net.JoinHostPort(m.cfg.Host, strconv.Itoa(m.cfg.Port))
-	client, err := ssh.Dial("tcp", addr, cc)
+	client, err := m.dial(addr, cc)
 	if err != nil {
 		if seSigner != nil && seSigner.wrongMac.Load() {
 			return ErrSEKeyWrongMac
 		}
 		if seSigner != nil && seSigner.noSE.Load() {
 			return ErrSEKeyNoSE
+		}
+		if login && !errors.Is(err, context.Canceled) {
+			return &LoginError{err}
 		}
 		return err
 	}
@@ -176,6 +195,41 @@ func (m *Manager) ensure() error {
 		m.mu.Unlock()
 	}()
 	return nil
+}
+
+// handshakeTimeout bounds the SSH handshake, which a server that accepts and
+// then says nothing would hold forever. Long, since an agent may ask its user.
+var handshakeTimeout = 2 * time.Minute
+
+// dial is ssh.Dial with a limit on the handshake too, cut short by Close.
+func (m *Manager) dial(addr string, cc *ssh.ClientConfig) (*ssh.Client, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.cancelDial.Store(&cancel)
+	defer m.cancelDial.Store(nil)
+	if m.closing.Load() > 0 { // Close looks for cancelDial after it sets this
+		return nil, context.Canceled
+	}
+	conn, err := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cc)
+	if !stop() && err == nil { // cancelled as it finished
+		c.Close()
+		err = context.Canceled
+	}
+	if err != nil {
+		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(c, chans, reqs), nil
 }
 
 // learn keeps a TOFU fingerprint as this manager's pin, so every redial
@@ -318,6 +372,11 @@ func nonce() string {
 }
 
 func (m *Manager) Close() {
+	m.closing.Add(1)
+	defer m.closing.Add(-1)
+	if cancel := m.cancelDial.Load(); cancel != nil {
+		(*cancel)()
+	}
 	m.mu.Lock()
 	if m.kaStop != nil {
 		close(m.kaStop)

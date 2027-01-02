@@ -115,7 +115,8 @@ This covers saved tunnels and Stack tunnels, and all three kinds. Today a drop e
 
 - New status `reconnecting`. On a drop the listener and its connections close, and the hub retries after 1 s, doubling to 30 s, until it succeeds or the tunnel is stopped. Programs using the port see a closed connection and must connect again.
 - **While the vault is locked, soft or hard, it does not dial.** The row says "reconnects after unlock", and an unlock retries at once. Nothing new is kept in memory across a lock.
-- **Ends instead of retrying**: a host key mismatch, a refused login (retrying could lock the account), a server whose target or pinned key is no longer the one the tunnel started on, and a local port taken meanwhile.
+- All tunnels of one server share its connection and its retry clock. One dials; the others follow once it is up, or end with it when the login or the host key is refused.
+- **Ends instead of retrying**: a host key mismatch, a refused login or a connection closed during it (retrying could lock the account), a server whose target or pinned key is no longer the one the tunnel started on, and a local port taken meanwhile.
 - A remote tunnel refused by the server during a reconnect is retried: the server may hold the old port until it notices the dead session.
 - A reconnect never counts as UI activity, so a tunnel cannot hold the vault open.
 - Stop works at any point, locked or not. Every place that asks whether a tunnel is running counts `reconnecting` too, including the save and delete guards and the badge.
@@ -126,7 +127,7 @@ After the workstation sleeps, a dead connection can take about a minute to notic
 
 ## Port clashes
 
-Before binding, the hub dials the port on `127.0.0.1` and `::1`. If anything answers, the start fails with "port 5432 is already in use on this machine".
+Before binding, the hub dials the port on `127.0.0.1` and `::1`. If anything answers, the start fails with "port 5432 is already in use".
 
 The bind alone does not catch it. Checked on macOS with Go on 2027-01-02: with a listener on `0.0.0.0:P`, `[::]:P` or `[::1]:P`, binding `127.0.0.1:P` succeeds. A tunnel would then silently take the place of a local Postgres, or `localhost` would reach one database and `127.0.0.1` another. Saved tunnels have this problem today and get the same fix.
 

@@ -68,10 +68,10 @@ func (h *Hub) tunnelDropped(lt *liveTunnel) bool {
 // is locked there is no secret to dial with, so it only waits. Nothing here
 // counts as UI activity.
 func (h *Hub) reconnectTunnel(lt *liveTunnel) (*ssh.Client, *tunnel.Forward) {
-	t := time.NewTicker(h.tunnels.tick)
+	ts := h.tunnels
+	t := time.NewTicker(ts.tick)
 	defer t.Stop()
-	wait := h.tunnels.retryFirst
-	next := time.Now().Add(wait)
+	wait, next := ts.retryFirst, time.Time{} // this tunnel's port; redialState has the server's
 	for {
 		select {
 		case <-lt.ended:
@@ -80,28 +80,61 @@ func (h *Hub) reconnectTunnel(lt *liveTunnel) (*ssh.Client, *tunnel.Forward) {
 		}
 		if !h.unlocked.Load() {
 			h.tunnelNote(lt, noteLocked)
-			wait, next = h.tunnels.retryFirst, time.Time{} // at once after the unlock
+			ts.resetRedial(lt.server) // dial at once after the unlock
+			wait, next = ts.retryFirst, time.Time{}
 			continue
 		}
 		h.tunnelNote(lt, noteConnLost)
-		if time.Now().Before(next) || !h.tunnels.claimDial(lt.server) {
+		if time.Now().Before(next) || !ts.claimRedial(lt.server) {
 			continue
 		}
+		select {
+		case <-lt.ended: // by another tunnel's refused login, just before this claim
+			ts.releaseRedial(lt.server, false)
+			return nil, nil
+		default:
+		}
 		client, fwd, f := h.redialTunnel(lt)
-		h.tunnels.releaseDial(lt.server)
 		switch {
 		case f == nil:
+			ts.releaseRedial(lt.server, false)
 			if up, _ := h.tunnelUp(lt, fwd, "reconnecting"); !up {
 				return nil, nil
 			}
 			return client, fwd
-		case !f.retry:
+		case f.retry:
+			ts.releaseRedial(lt.server, f.dial)
+			if !f.dial {
+				wait = min(wait*2, tunnelRetryMax)
+				next = time.Now().Add(wait)
+			}
+		default:
 			h.logTunnel(lt.server, lt.def.ID, f.detail)
-			h.endTunnel(lt, f.msg)
+			if f.dial { // the same login or host key would fail for each of them
+				h.endDropped(lt.server, f.msg)
+			} else {
+				h.endTunnel(lt, f.msg)
+			}
+			ts.releaseRedial(lt.server, false)
 			return nil, nil
 		}
-		wait = min(wait*2, tunnelRetryMax)
-		next = time.Now().Add(wait)
+	}
+}
+
+// endDropped ends every tunnel of server after a dial to it failed for good.
+// One still "running" goes too: they share the connection that is gone, and it
+// only has not noticed yet.
+func (h *Hub) endDropped(server, reason string) {
+	h.tunnels.mu.Lock()
+	var lts []*liveTunnel
+	for _, lt := range h.tunnels.live {
+		if lt.server == server && (lt.status == "reconnecting" || lt.status == "running") {
+			lts = append(lts, lt)
+		}
+	}
+	h.tunnels.mu.Unlock()
+	for _, lt := range lts {
+		h.endTunnel(lt, reason)
 	}
 }
 
@@ -136,21 +169,49 @@ func (h *Hub) tunnelNote(lt *liveTunnel, note string) {
 	}
 }
 
-// claimDial lets one reconnect at a time dial server: a dial can hold the
-// connection's mutex for 30 s, and a queue of them would block a terminal or
-// a save. The others find the open connection on their next tick.
-func (ts *tunnelSet) claimDial(server string) bool {
+// redialState paces the dials to one server, whose tunnels share one
+// connection: a dial can hold the connection's mutex for 30 s, and one per
+// tunnel would keep a terminal or a save waiting behind them.
+type redialState struct {
+	dialing bool
+	wait    time.Duration
+	next    time.Time
+}
+
+// claimRedial lets one tunnel at a time dial server, when a dial is due. The
+// others find the open connection on their next tick.
+func (ts *tunnelSet) claimRedial(server string) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.dialing[server] {
+	r := ts.redial[server]
+	if r == nil {
+		r = &redialState{wait: ts.retryFirst, next: time.Now().Add(ts.retryFirst)}
+		ts.redial[server] = r
+	}
+	if r.dialing || time.Now().Before(r.next) {
 		return false
 	}
-	ts.dialing[server] = true
+	r.dialing = true
 	return true
 }
 
-func (ts *tunnelSet) releaseDial(server string) {
+func (ts *tunnelSet) releaseRedial(server string, failed bool) {
 	ts.mu.Lock()
-	delete(ts.dialing, server)
-	ts.mu.Unlock()
+	defer ts.mu.Unlock()
+	r := ts.redial[server]
+	r.dialing = false
+	if !failed {
+		r.wait, r.next = ts.retryFirst, time.Time{}
+		return
+	}
+	r.wait = min(r.wait*2, tunnelRetryMax)
+	r.next = time.Now().Add(r.wait)
+}
+
+func (ts *tunnelSet) resetRedial(server string) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if r := ts.redial[server]; r != nil {
+		r.wait, r.next = ts.retryFirst, time.Time{}
+	}
 }

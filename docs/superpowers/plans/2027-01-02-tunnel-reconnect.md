@@ -23,8 +23,8 @@
 
 ## Tasks
 
-- [ ] **1. Port clash.** `internal/hub/tunnels.go`: `portAnswers(port int) bool` dials `127.0.0.1` and `::1`, used for `local` and `dynamic` before binding. Test `TestTunnelPortClash`: a listener on `0.0.0.0`, `[::]` and `[::1]` each makes `tunnels.start` answer `port N is already in use`.
-- [ ] **2. Reconnect.** `connectTunnel(lt, dc) (*ssh.Client, *tunnel.Forward, *tunnelFail)`, `watchTunnel(lt, client, fwd)`, status `reconnecting`. Tests: a drop returns to `running` and echoes again; locked means no dial until unlock; Stop while reconnecting; changed host key; refused login; remote forward; idle lock still fires; save, delete and start guards.
-- [ ] **3. App.** `model.TunnelLive`, `RunningTunnels` and `RemoteTunnels` count `reconnecting`; the row shows it with the hub's note and a Stop button. Protocol 18.
-- [ ] **4. Docs.** `.claude/rules/tunnels.md`, `.claude/rules/hub-doors.md`, `README.md`, a pointer in the 3b spec.
-- [ ] **Gate.** `go vet ./... && go test -race ./...` in the root and in `app/`, then the review.
+- [x] **1. Port clash.** `internal/hub/tunnels.go`: `portAnswers(port int) bool` dials `127.0.0.1` and `::1`, used for `local` and `dynamic` before binding. Test `TestTunnelPortClash`: a listener on `0.0.0.0`, `[::]` and `[::1]` each makes `tunnels.start` answer `port N is already in use`.
+- [x] **2. Reconnect.** `connectTunnel(lt, dc) (*ssh.Client, *tunnel.Forward, *tunnelFail)`, `watchTunnel(lt, client, fwd)`, status `reconnecting`. Tests: a drop returns to `running` and echoes again; locked means no dial until unlock; Stop while reconnecting; changed host key; refused login; remote forward; idle lock still fires; save, delete and start guards.
+- [x] **3. App.** `model.TunnelLive`, `RunningTunnels` and `RemoteTunnels` count `reconnecting`; the row shows it with the hub's note and a Stop button. Protocol 18.
+- [x] **4. Docs.** `.claude/rules/tunnels.md`, `.claude/rules/hub-doors.md`, `README.md`, a pointer in the 3b spec.
+- [x] **Gate.** `go vet ./... && go test -race ./...` in the root and in `app/`, then the review.

@@ -48,12 +48,12 @@ func (lt *liveTunnel) active() bool {
 // serialises every tunnel state change's audit record and tunnels.state
 // with every other's, so both go out in the order the changes happened. It
 // is held across fwd.Close, audit, and the sink, and nothing under it takes
-// h.mu. mu guards live, every liveTunnel field, dialing, and waiters.
+// h.mu. mu guards live, every liveTunnel field, redial, and waiters.
 type tunnelSet struct {
 	evMu    sync.Mutex
 	mu      sync.Mutex
-	live    map[string]*liveTunnel // server + "\x00" + id
-	dialing map[string]bool        // servers a reconnect is dialling
+	live    map[string]*liveTunnel  // server + "\x00" + id
+	redial  map[string]*redialState // by server, while its tunnels reconnect
 	waiters map[*ssh.Client]chan struct{}
 	sink    func(tunnelState)
 	sinkGen uint64
@@ -70,7 +70,7 @@ type tunnelState struct {
 }
 
 func newTunnelSet() *tunnelSet {
-	return &tunnelSet{live: map[string]*liveTunnel{}, dialing: map[string]bool{}, waiters: map[*ssh.Client]chan struct{}{}, tick: tunnelTick, retryFirst: tunnelRetryFirst}
+	return &tunnelSet{live: map[string]*liveTunnel{}, redial: map[string]*redialState{}, waiters: map[*ssh.Client]chan struct{}{}, tick: tunnelTick, retryFirst: tunnelRetryFirst}
 }
 
 // clientDone returns a channel closed when client.Wait returns, starting the
@@ -497,11 +497,12 @@ func (h *Hub) StartTunnel(server, id string) error {
 }
 
 // tunnelFail is why connectTunnel gave up: msg for the author, detail for
-// stderr and the audit, retry when the same attempt can work later.
+// stderr and the audit, retry when the same attempt can work later, dial when
+// it is the server's connection that failed, not this tunnel's port.
 type tunnelFail struct {
-	msg    string
-	detail error
-	retry  bool
+	msg         string
+	detail      error
+	retry, dial bool
 }
 
 // connectTunnel dials server (or uses its open connection) and binds def.
@@ -515,11 +516,11 @@ func (h *Hub) connectTunnel(def config.Tunnel, server string, dc sshx.DialConfig
 	var unknown *sshx.HostKeyUnknownError
 	switch {
 	case errors.As(err, &unknown):
-		return nil, nil, &tunnelFail{msg: "open a terminal to this host once to trust its host key", detail: err}
+		return nil, nil, &tunnelFail{msg: "open a terminal to this host once to trust its host key", detail: err, dial: true}
 	case errors.Is(err, sshx.ErrHostKeyMismatch):
-		return nil, nil, &tunnelFail{msg: "host key changed", detail: err}
+		return nil, nil, &tunnelFail{msg: "host key changed", detail: err, dial: true}
 	case err != nil:
-		return nil, nil, &tunnelFail{msg: "connection failed", detail: err, retry: networkError(err)}
+		return nil, nil, &tunnelFail{msg: "connection failed", detail: err, retry: networkError(err), dial: true}
 	}
 	if afterTunnelDialed != nil {
 		afterTunnelDialed()
@@ -550,11 +551,15 @@ func (h *Hub) connectTunnel(def config.Tunnel, server string, dc sshx.DialConfig
 	return client, fwd, nil
 }
 
-// networkError is a dial that failed on the way to the server. A refused
-// login is not one: repeating it could lock the account.
+// networkError is a dial that failed on the way to the server, or that an
+// edit of the server cut short. A refused login is not one.
 func networkError(err error) bool {
+	var login *sshx.LoginError
+	if errors.As(err, &login) {
+		return false
+	}
 	var ne net.Error
-	return errors.As(err, &ne) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	return errors.As(err, &ne) || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // portAnswers is whether a program here already serves port. Binding

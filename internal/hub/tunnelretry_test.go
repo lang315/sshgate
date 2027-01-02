@@ -166,15 +166,43 @@ func TestTunnelReconnectGivesUp(t *testing.T) {
 	t.Run("login refused", func(t *testing.T) {
 		fastRetry(t)
 		fx := tunnelsHub(t)
-		id, _ := startEcho(t, fx, "local")
+		ids := make([]string, 3) // one connection, so one login between them
+		for i := range ids {
+			ids[i], _ = startEcho(t, fx, "local")
+		}
 		fx.srv.RefuseAuth()
 		fx.srv.DropConns()
-		if st := waitTunnel(t, fx, id, "error"); st["error"] != "connection failed" {
-			t.Fatalf("%v", st)
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			failed := 0
+			for _, r := range listTunnels(t, fx) {
+				if r.Status == "error" && r.Error == "connection failed" {
+					failed++
+				}
+			}
+			if failed == len(ids) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%+v", listTunnels(t, fx))
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 		if n := fx.srv.AuthTries(); n != 1 {
 			t.Fatalf("%d login attempts, want 1: more could lock the account", n)
+		}
+	})
+	// A server may hang up on a bad login instead of refusing it.
+	t.Run("hangs up on the login", func(t *testing.T) {
+		fastRetry(t)
+		fx := tunnelsHub(t)
+		id, _ := startEcho(t, fx, "local")
+		fx.srv.HangUpOnAuth()
+		fx.srv.DropConns()
+		if st := waitTunnel(t, fx, id, "error"); st["error"] != "connection failed" {
+			t.Fatalf("%v", st)
+		}
+		if n := fx.srv.AuthTries(); n != 1 {
+			t.Fatalf("%d login attempts, want 1", n)
 		}
 	})
 	t.Run("host key changed", func(t *testing.T) {
@@ -249,6 +277,32 @@ func TestTunnelRemoteRefusedOnReconnect(t *testing.T) {
 	held.Close()
 	waitTunnel(t, fx, id, "running")
 	echoThrough(t, lp)
+}
+
+// A host that accepts connections and never answers must not hold up the
+// others: an edit or a delete of it cuts the reconnect's dial short.
+func TestTunnelReconnectToASilentHost(t *testing.T) {
+	fastRetry(t)
+	fx := tunnelsHub(t)
+	id, _ := startEcho(t, fx, "local")
+	fx.srv.Silence()
+	fx.srv.DropConns()
+	waitTunnel(t, fx, id, "reconnecting")
+	select {
+	case <-fx.srv.Silenced: // the reconnect is waiting for the handshake
+	case <-time.After(10 * time.Second):
+		t.Fatal("no reconnect")
+	}
+	done := make(chan error, 1)
+	go func() { done <- fx.h.DeleteServer("fs") }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delete waits for the silent host")
+	}
 }
 
 // A reconnect loop is not UI activity: the vault still locks on idle.
