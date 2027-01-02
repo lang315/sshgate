@@ -361,15 +361,14 @@ func (h *Hub) tunnelRunning(server, id string) bool {
 // entry, which would drop the hub's only handle on its Forward and orphan
 // the listener.
 func (h *Hub) SaveTunnel(server string, t config.Tunnel) (config.Tunnel, error) {
-	key, err := h.writeKey()
-	if err != nil {
+	if err := h.checkWritable(); err != nil {
 		return t, err
 	}
-	defer clear(key)
 	if t.ID != "" && h.tunnelRunning(server, t.ID) {
 		return t, errors.New("stop the tunnel first")
 	}
-	err = config.Update(h.o.StorePath, key, func(f *config.File) error {
+	h.mu.Lock()
+	written, reloadErr := h.writeVaultLocked(func(f *config.File, _ []byte) error {
 		i := slices.IndexFunc(f.Servers, func(s config.Server) bool { return s.Name == server })
 		if i < 0 {
 			return serverNotFound(server)
@@ -395,10 +394,10 @@ func (h *Hub) SaveTunnel(server string, t config.Tunnel) (config.Tunnel, error) 
 		s.Tunnels[j] = t
 		return nil
 	})
-	if err != nil {
-		return t, err
+	h.mu.Unlock()
+	if !written {
+		return t, reloadErr
 	}
-	reloadErr := h.Reload()
 	h.tunnels.mu.Lock()
 	if cur := h.tunnels.live[tunnelKey(server, t.ID)]; cur != nil && cur.status == "error" {
 		delete(h.tunnels.live, tunnelKey(server, t.ID)) // an old error entry
@@ -410,18 +409,17 @@ func (h *Hub) SaveTunnel(server string, t config.Tunnel) (config.Tunnel, error) 
 }
 
 func (h *Hub) DeleteTunnel(server, id string) error {
-	key, err := h.writeKey()
-	if err != nil {
+	if err := h.checkWritable(); err != nil {
 		return err
 	}
-	defer clear(key)
 	h.tunnels.mu.Lock()
 	lt := h.tunnels.live[tunnelKey(server, id)]
 	h.tunnels.mu.Unlock()
 	if lt != nil {
 		h.endTunnel(lt, "")
 	}
-	err = config.Update(h.o.StorePath, key, func(f *config.File) error {
+	h.mu.Lock()
+	written, reloadErr := h.writeVaultLocked(func(f *config.File, _ []byte) error {
 		i := slices.IndexFunc(f.Servers, func(s config.Server) bool { return s.Name == server })
 		if i < 0 {
 			return serverNotFound(server)
@@ -434,10 +432,10 @@ func (h *Hub) DeleteTunnel(server, id string) error {
 		s.Tunnels = slices.Delete(s.Tunnels, j, j+1)
 		return nil
 	})
-	if err != nil {
-		return err
+	h.mu.Unlock()
+	if !written {
+		return reloadErr
 	}
-	reloadErr := h.Reload()
 	// A tunnels.start may have raced in between our endTunnel above and the
 	// write and claimed a fresh live entry for this id; end that one too
 	// (endTunnel closes its Forward). Only an error entry is dropped here: a

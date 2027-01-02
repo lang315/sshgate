@@ -137,11 +137,32 @@ func (h *Hub) writeKeyLocked() ([]byte, error) {
 	return nil, errNoVault
 }
 
-// writeKey returns a copy of the master key for a store write.
-func (h *Hub) writeKey() ([]byte, error) {
+// checkWritable fails as a vault write would right now. It is for work to
+// refuse early; the write itself checks again.
+func (h *Hub) checkWritable() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.writeKeyLocked()
+	key, err := h.writeKeyLocked()
+	clear(key)
+	return err
+}
+
+// writeVaultLocked changes the vault file with fn and reads it back. Every
+// write but vault.create and a trusted pin goes through it. The caller holds
+// h.mu, and keeps it for whatever must agree with the write, such as ending a
+// grant: a lock or another write then comes before all of it or after. Once
+// written is true the change is on disk, and err is only the reload's: audit
+// it and finish. fn's key is cleared when this returns.
+func (h *Hub) writeVaultLocked(fn func(f *config.File, key []byte) error) (written bool, err error) {
+	key, err := h.writeKeyLocked()
+	if err != nil {
+		return false, err
+	}
+	defer clear(key)
+	if err := config.Update(h.o.StorePath, key, func(f *config.File) error { return fn(f, key) }); err != nil {
+		return false, err
+	}
+	return true, h.reloadLocked()
 }
 
 // denyPending denies name's pending AI requests: each was for the server as
@@ -192,27 +213,19 @@ func (h *Hub) SaveServer(original string, in config.ServerInput) error {
 // inherit a leftover one; arming (armLocked) runs under the new name.
 func (h *Hub) SaveServerWithAutoAllow(original string, in config.ServerInput, mode string) error {
 	h.mu.Lock()
-	key, err := h.writeKeyLocked()
-	if err != nil {
-		h.mu.Unlock()
-		return err
-	}
-	defer clear(key)
 	var before, after config.Server
-	err = config.Update(h.o.StorePath, key, func(f *config.File) error {
-		var err error
+	written, reloadErr := h.writeVaultLocked(func(f *config.File, key []byte) (err error) {
 		before, after, err = config.ApplyServer(f, original, in, key)
 		return err
 	})
-	if err != nil {
+	if !written {
 		h.mu.Unlock()
-		return err
+		return reloadErr
 	}
 	name := original
 	if name == "" {
 		name = in.Name
 	}
-	reloadErr := h.reloadLocked()
 	endedOld := h.endGrantLocked(name) || before.AutoAllow
 	if endedOld {
 		h.auditGrantEnded(name, "saved")
@@ -283,14 +296,8 @@ func (h *Hub) SaveServerWithAutoAllow(original string, in config.ServerInput, mo
 // SaveServer.
 func (h *Hub) DeleteServer(name string) error {
 	h.mu.Lock()
-	key, err := h.writeKeyLocked()
-	if err != nil {
-		h.mu.Unlock()
-		return err
-	}
-	defer clear(key)
 	var hadFlag bool
-	err = config.Update(h.o.StorePath, key, func(f *config.File) error {
+	written, reloadErr := h.writeVaultLocked(func(f *config.File, _ []byte) error {
 		for i, s := range f.Servers {
 			if s.Name == name {
 				hadFlag = s.AutoAllow
@@ -300,11 +307,10 @@ func (h *Hub) DeleteServer(name string) error {
 		}
 		return serverNotFound(name)
 	})
-	if err != nil {
+	if !written {
 		h.mu.Unlock()
-		return err
+		return reloadErr
 	}
-	reloadErr := h.reloadLocked()
 	had := h.endGrantLocked(name)
 	ended := had || hadFlag
 	if ended {
@@ -328,15 +334,9 @@ func (h *Hub) DeleteServer(name string) error {
 // one-h.mu-section pattern as SaveServer.
 func (h *Hub) ForgetHostKey(name string) error {
 	h.mu.Lock()
-	key, err := h.writeKeyLocked()
-	if err != nil {
-		h.mu.Unlock()
-		return err
-	}
-	defer clear(key)
 	var old string
 	var hadFlag bool
-	err = config.Update(h.o.StorePath, key, func(f *config.File) error {
+	written, reloadErr := h.writeVaultLocked(func(f *config.File, _ []byte) error {
 		for i := range f.Servers {
 			if f.Servers[i].Name == name {
 				old = f.Servers[i].HostKey
@@ -348,11 +348,10 @@ func (h *Hub) ForgetHostKey(name string) error {
 		}
 		return serverNotFound(name)
 	})
-	if err != nil {
+	if !written {
 		h.mu.Unlock()
-		return err
+		return reloadErr
 	}
-	reloadErr := h.reloadLocked()
 	had := h.endGrantLocked(name)
 	ended := had || hadFlag
 	if ended {
@@ -375,9 +374,11 @@ var recordHostKey = config.RecordHostKey
 
 // recordTrust pins the key a trusted open just verified. The write is
 // skipped, and the open fails, if the server got a pin or moved to another
-// host or port while the dial ran.
+// host or port while the dial ran, or the vault got locked.
 func (h *Hub) recordTrust(name string, dc sshx.DialConfig) error {
-	key, err := h.writeKey()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key, err := h.writeKeyLocked()
 	if err != nil {
 		return err
 	}
@@ -388,7 +389,7 @@ func (h *Hub) recordTrust(name string, dc sshx.DialConfig) error {
 	// Unlike servers.*, a failed reload does not fail the call: the pin is
 	// written and the key verified, so the open proceeds. Reload remembers
 	// the failure as storeError.
-	_ = h.Reload()
+	_ = h.reloadLocked()
 	h.auditConfig(broker.ConfigRecord{Action: "trust", Server: name, Host: dc.Host, Port: dc.Port, Fingerprint: dc.HostKey, Algo: dc.HostKeyAlgo})
 	return nil
 }

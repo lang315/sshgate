@@ -74,11 +74,9 @@ func (h *Hub) candidates(ctx context.Context, aliases []string) ([]sshconfig.Can
 // ImportScan lists every alias in the SSH config as an import candidate. It
 // needs an unlocked vault, like every host write.
 func (h *Hub) ImportScan(ctx context.Context) (importScan, error) {
-	key, err := h.writeKey()
-	if err != nil {
+	if err := h.checkWritable(); err != nil {
 		return importScan{}, err
 	}
-	clear(key)
 	path := h.sshConfigPath()
 	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 		return importScan{Candidates: []sshconfig.Candidate{}, Note: "No ~/.ssh/config"}, nil
@@ -96,11 +94,9 @@ func (h *Hub) ImportScan(ctx context.Context) (importScan, error) {
 // lands in one write, or none does.
 func (h *Hub) ImportApply(ctx context.Context, names []string) (imported []string, skipped []importSkip, err error) {
 	imported, skipped = []string{}, []importSkip{}
-	key, err := h.writeKey()
-	if err != nil {
+	if err := h.checkWritable(); err != nil {
 		return nil, nil, err
 	}
-	clear(key) // taken again for the write: the vault may lock while ssh -G runs
 	all, err := sshconfig.Aliases(h.sshConfigPath())
 	if err != nil {
 		return nil, nil, err
@@ -129,13 +125,10 @@ func (h *Hub) ImportApply(ctx context.Context, names []string) (imported []strin
 	if len(ready) == 0 {
 		return imported, skipped, nil
 	}
-	if key, err = h.writeKey(); err != nil {
-		return nil, nil, err
-	}
-	defer clear(key)
 	var done []sshconfig.Candidate
 	var late []importSkip
-	err = config.Update(h.o.StorePath, key, func(f *config.File) error {
+	h.mu.Lock() // the vault may have locked while ssh -G ran
+	written, reloadErr := h.writeVaultLocked(func(f *config.File, key []byte) error {
 		done, late = nil, nil
 		for _, c := range ready {
 			if _, dup := f.FindServer(c.Alias); dup { // added since the scan
@@ -152,11 +145,11 @@ func (h *Hub) ImportApply(ctx context.Context, names []string) (imported []strin
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, nil, err
+	h.mu.Unlock()
+	if !written {
+		return nil, nil, reloadErr
 	}
 	skipped = append(skipped, late...)
-	reloadErr := h.Reload()
 	for _, c := range done {
 		imported = append(imported, c.Alias)
 		h.auditConfig(broker.ConfigRecord{Action: "import", Server: c.Alias, Host: c.Host, Port: c.Port, Fingerprint: c.HostKey, Algo: c.HostKeyAlgo})

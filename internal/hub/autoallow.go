@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -143,9 +142,7 @@ func (h *Hub) armLocked(name, mode string) ([]endedNote, error) {
 
 	var notes []endedNote
 	if timed == s.AutoAllow { // timed over forever clears the flag; a new forever sets it
-		key := bytes.Clone(h.deps.MasterKey) // non-nil: autoEligibleLocked's checkLocked just passed
-		defer clear(key)
-		if err := config.Update(h.o.StorePath, key, func(f *config.File) error {
+		written, err := h.writeVaultLocked(func(f *config.File, _ []byte) error {
 			for i := range f.Servers {
 				if f.Servers[i].Name == name {
 					f.Servers[i].AutoAllow = !timed
@@ -153,7 +150,8 @@ func (h *Hub) armLocked(name, mode string) ([]endedNote, error) {
 				}
 			}
 			return serverNotFound(name)
-		}); err != nil {
+		})
+		if !written {
 			return nil, err
 		}
 		// The write stands from here on; every remaining failure must audit
@@ -165,7 +163,7 @@ func (h *Hub) armLocked(name, mode string) ([]endedNote, error) {
 				h.auditConfig(broker.ConfigRecord{Action: "autoAllowOn", Server: name, Forever: true})
 			}
 		}
-		if err := h.reloadLocked(); err != nil {
+		if err != nil {
 			auditFlagChange()
 			// timed just cleared a flag that was forever (the only way
 			// into this branch with timed==true): if a forever grant was
@@ -279,27 +277,15 @@ func (h *Hub) autoAllowOff(name, reason string) error {
 	}
 	wrote := false
 	if flag {
-		key, keyErr := h.writeKeyLocked()
-		if keyErr != nil {
-			err = keyErr
-		} else {
-			updateErr := config.Update(h.o.StorePath, key, func(f *config.File) error {
-				for i := range f.Servers {
-					if f.Servers[i].Name == name {
-						f.Servers[i].AutoAllow = false
-						return nil
-					}
+		wrote, err = h.writeVaultLocked(func(f *config.File, _ []byte) error {
+			for i := range f.Servers {
+				if f.Servers[i].Name == name {
+					f.Servers[i].AutoAllow = false
+					return nil
 				}
-				return serverNotFound(name)
-			})
-			clear(key)
-			if updateErr != nil {
-				err = updateErr
-			} else {
-				wrote = true
-				err = h.reloadLocked() // returned to the caller; the write stands regardless
 			}
-		}
+			return serverNotFound(name)
+		})
 	}
 	had := h.endGrantLocked(name)
 	ended := had || wrote

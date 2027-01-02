@@ -188,8 +188,8 @@ func TestSoftLockRefusesWritesAndGrantChanges(t *testing.T) {
 	}
 	softLockForTest(h)
 
-	if _, err := h.writeKey(); !errors.Is(err, ErrLocked) {
-		t.Fatalf("writeKey = %v, want ErrLocked", err)
+	if err := h.checkWritable(); !errors.Is(err, ErrLocked) {
+		t.Fatalf("checkWritable = %v, want ErrLocked", err)
 	}
 	if err := h.DeleteServer("vis"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("DeleteServer = %v, want ErrLocked", err)
@@ -737,8 +737,8 @@ func TestSoftLockKeepsKeyOutOfDeps(t *testing.T) {
 	if !h.Deps().IsLocked("enc") {
 		t.Fatal("Deps().IsLocked(enc) = false under soft lock")
 	}
-	if _, err := h.writeKey(); !errors.Is(err, ErrLocked) {
-		t.Fatalf("writeKey = %v, want ErrLocked", err)
+	if err := h.checkWritable(); !errors.Is(err, ErrLocked) {
+		t.Fatalf("checkWritable = %v, want ErrLocked", err)
 	}
 }
 

@@ -23,21 +23,21 @@ func (h *Hub) SetSoftLockLimit(limit string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	key, err := h.writeKeyLocked()
+	clear(key)
 	if err != nil {
 		return err
 	}
-	defer clear(key)
 	if h.deps.File.SoftLockLimit == stored {
 		return nil
 	}
-	if err := config.Update(h.o.StorePath, key, func(f *config.File) error {
+	written, err := h.writeVaultLocked(func(f *config.File, _ []byte) error {
 		f.SoftLockLimit = stored
 		return nil
-	}); err != nil {
-		return err
+	})
+	if written {
+		h.auditConfig(broker.ConfigRecord{Action: "softLockLimit", Limit: limit})
 	}
-	h.auditConfig(broker.ConfigRecord{Action: "softLockLimit", Limit: limit})
-	return h.reloadLocked()
+	return err
 }
 
 // softLockLimitForUI is the limit in force as a UI-door value, only while
