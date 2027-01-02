@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -468,5 +469,30 @@ func TestBridgeRequestSecretsOldHub(t *testing.T) {
 	res := callTool(t, BuildBridgeServer(fakeHub(t, nil, "")), "request-secrets", map[string]any{"server": "vis", "path": "/srv/.env", "keys": []string{"A"}})
 	if !res.IsError || !strings.Contains(text(res), "older than this bridge") || !strings.Contains(text(res), "restart the app") {
 		t.Fatalf("got %q", text(res))
+	}
+}
+
+// TestBridgeInstructions checks the guide a client gets before it loads any
+// tool: it names every tool, and fits what Claude Code keeps (4096 characters).
+func TestBridgeInstructions(t *testing.T) {
+	srv := BuildBridgeServer(fakeHub(t, nil, ""))
+	ct, st := mcp.NewInMemoryTransports()
+	go srv.Run(context.Background(), st)
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil).Connect(context.Background(), ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	got := cs.InitializeResult().Instructions
+	if len(got) > 4096 {
+		t.Errorf("instructions are %d bytes, over 4096", len(got))
+	}
+	for name := range toolDescriptions(t, srv) {
+		if !regexp.MustCompile(`(^|[^\w-])` + name + `($|[^\w-])`).MatchString(got) {
+			t.Errorf("instructions do not name the tool %q", name)
+		}
+	}
+	if !strings.Contains(got, "User chose to run this in their terminal") {
+		t.Error("instructions do not explain the Send to tab answer")
 	}
 }
