@@ -42,6 +42,7 @@ const allHosts = "All hosts"
 // entered or left. The tab reads again once it shows.
 func (a *App) auditReset() {
 	a.auditDrop()
+	a.audit.open, a.audit.raw = nil, nil
 	a.audit.list = model.AuditList{Status: "idle"}
 }
 
@@ -50,15 +51,6 @@ func (a *App) auditDrop() {
 	v := &a.audit
 	v.read.drop()
 	v.older, v.typedAt = false, time.Time{}
-}
-
-// auditLocked follows the locked notification: nothing shown, and nothing
-// read until the ready screen is entered again (auditReset).
-func (a *App) auditLocked() {
-	v := &a.audit
-	a.auditDrop()
-	v.open, v.raw = nil, nil
-	v.list = model.ClearOnLock()
 }
 
 // auditAppended merges an audit.appended record into the list read with

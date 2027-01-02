@@ -80,19 +80,6 @@ func PausedHosts(servers []hubapi.Server) []string {
 	return out
 }
 
-// DropOnLock is the locked view: timed grants vanish, forever ones pause.
-func DropOnLock(servers []hubapi.Server) []hubapi.Server {
-	out := append([]hubapi.Server(nil), servers...)
-	for i := range out {
-		if out[i].AutoAllow != nil && out[i].AutoAllow.Forever {
-			out[i].AutoAllow = &hubapi.AutoAllow{Forever: true, Paused: true}
-		} else {
-			out[i].AutoAllow = nil
-		}
-	}
-	return out
-}
-
 func ApplyOff(servers []hubapi.Server, name string) []hubapi.Server {
 	out := append([]hubapi.Server(nil), servers...)
 	for i := range out {

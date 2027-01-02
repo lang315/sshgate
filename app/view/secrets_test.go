@@ -231,15 +231,16 @@ func TestTypedValuesAreDropped(t *testing.T) {
 	}
 }
 
-// Frames are drawn between the locked note and the status reply that brings
-// the lock screen: the field must not give the old value back on Undo.
+// The request still waits after an unlock and its card shows again: the field
+// must not give the old value back on Undo.
 func TestALockLeavesNothingForUndoToRestore(t *testing.T) {
-	a, tt, _, _ := secretsCard(t, "A_KEY")
+	a, tt, _, d := secretsCard(t, "A_KEY")
+	pendingList(d, a.Items()[0].Request)
 	typeInto(t, tt, "A_KEY for box", "marker-value")
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("x") // pasted over: the value is now one Undo step back
 	tt.Frame()
-	note(t, a, tt, "locked", map[string]any{"reason": "idle"})
+	lockThenUnlock(t, a, tt, d)
 	if err := tt.Click("A_KEY for box"); err != nil {
 		t.Fatal(err)
 	}

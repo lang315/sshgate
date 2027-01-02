@@ -322,12 +322,8 @@ func TestAuditAppendLive(t *testing.T) {
 		t.Fatalf("in flight %v", seqs(l.Entries))
 	}
 
-	// Cleared on lock; idle and cleared ignore live records.
-	c := ClearOnLock()
-	if !reflect.DeepEqual(c, AuditList{Status: "cleared"}) {
-		t.Fatalf("cleared %+v", c)
-	}
-	for _, l := range []AuditList{c, {Status: "idle"}, {Status: "error"}} {
+	// A list that was not read ignores live records.
+	for _, l := range []AuditList{{Status: "idle"}, {Status: "error"}} {
 		if _, ok := AppendLive(l, entry(9, ""), hubapi.AuditQuery{}, true); ok {
 			t.Errorf("%s took a live record", l.Status)
 		}

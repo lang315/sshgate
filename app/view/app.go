@@ -235,6 +235,10 @@ func (a *App) refresh() {
 	})
 }
 
+// setScreen shows the screen the hub's state asks for. What ends with the
+// ready screen (a lock, a hub stop) ends here and nowhere else: lists,
+// dialogs and the secrets typed in them, sends and confirms that wait.
+// Terminals, tunnels and Files tabs stay.
 func (a *App) setScreen() {
 	next := model.ScreenFor(a.hubState, a.status)
 	prev := a.screen
@@ -249,6 +253,7 @@ func (a *App) setScreen() {
 		a.inboundReset()
 	}
 	if next == model.ScreenLocked {
+		a.failSends("vault locked") // nothing is pasted behind the lock screen
 		a.loadTouch()
 	}
 	switch next {
@@ -313,12 +318,14 @@ func (a *App) Note(method string, params json.RawMessage) {
 	switch e := ev.(type) {
 	case hubapi.LockedEvent:
 		a.lockReason = model.LockKind(e.Reason, a.lockReason)
-		a.auditLocked()
-		a.secrets = nil             // at the note, as endReveal below
-		a.failSends("vault locked") // nothing is pasted behind the lock screen
-		a.servers = model.DropOnLock(a.servers)
-		a.endReveal() // at the note, not at the status reply that drops the editor
+		if a.status != nil { // lock now: the status reply may take callTimeout
+			s := *a.status
+			s.Locked = true
+			a.status = &s
+			a.setScreen()
+		}
 		a.refresh()
+		a.refreshApplied = a.refreshGen // a reply asked for before the note still says unlocked
 	case hubapi.AutoOffEvent:
 		a.dropped[e.Server] = true
 		a.lockHosts = model.DropLockHost(a.lockHosts, e.Server)

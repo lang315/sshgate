@@ -485,19 +485,11 @@ func TestUnlockAndLockRules(t *testing.T) {
 	}
 }
 
-func TestLockedNoteSetsReasonAndPausesForever(t *testing.T) {
-	d := &fakeDoor{status: hubapi.Status{HasVault: true}, servers: []hubapi.Server{{Name: "a", AutoAllow: &hubapi.AutoAllow{Forever: true}}, {Name: "b", AutoAllow: &hubapi.AutoAllow{Until: "2099-01-01T00:00:00Z"}}}}
+func TestLockedNoteSetsTheReason(t *testing.T) {
+	d := &fakeDoor{status: hubapi.Status{HasVault: true}}
 	a, tt, _, _ := newApp(t, d)
 	d.set(func() { d.status.Locked = true })
-	// Run only the note: the status reply it asks for moves to the locked
-	// screen, which clears the host list.
-	a.Update(func() { a.Note("locked", json.RawMessage(`{"reason":"idle"}`)) })
-	tt.flushOnce()
-	s := a.Servers()
-	if len(s) != 2 || !reflect.DeepEqual(s[0].AutoAllow, &hubapi.AutoAllow{Forever: true, Paused: true}) || s[1].AutoAllow != nil {
-		t.Fatalf("servers after the locked note: %+v %+v", s[0].AutoAllow, s[1].AutoAllow)
-	}
-	tt.flush()
+	note(t, a, tt, "locked", map[string]string{"reason": "idle"})
 	if a.LockReason() != "idle" {
 		t.Fatal(a.LockReason())
 	}
@@ -505,6 +497,45 @@ func TestLockedNoteSetsReasonAndPausesForever(t *testing.T) {
 	if a.LockReason() != "idle" {
 		t.Fatal("grantsEnded replaced the stored reason:", a.LockReason())
 	}
+}
+
+// The note is the lock: what a lock ends is gone before the hub answers the
+// status call, and a status asked for before the note does not bring it back.
+func TestLockedNoteLocksBeforeTheStatusReply(t *testing.T) {
+	d := &fakeDoor{status: hubapi.Status{HasVault: true}, servers: []hubapi.Server{boxServer}}
+	a, tt, _, _ := newApp(t, d)
+	tt.flush()
+	_, releaseOld := hold(d, "status")
+	a.Update(a.refresh) // answers "unlocked", late
+	tt.flush()
+	a.Update(func() {
+		a.openEditor("box", false)
+		a.editor.draft.Name = "box2"
+		a.settings = &settingsState{password: "typed-master", touchOn: true}
+		a.newDev = &newDeviceState{}
+		a.del = &deleteState{name: "box"}
+	})
+	tt.flush()
+	_, releaseNew := hold(d, "status")
+	d.set(func() { d.status.Locked = true })
+	note(t, a, tt, "locked", map[string]string{"reason": "manual"})
+	check := func(when string) {
+		t.Helper()
+		if a.Screen() != model.ScreenLocked || a.editor != nil || a.settings != nil || a.newDev != nil || a.del != nil || a.Servers() != nil {
+			t.Fatalf("%s: screen %s, dialogs %+v, servers %v", when, a.Screen(), a.dialogs, a.Servers())
+		}
+	}
+	check("before the reply")
+	d.resetCalls()
+	releaseOld()
+	tt.flush()
+	check("after an older reply")
+	if got := d.callList(); len(got) != 0 {
+		t.Fatalf("the older reply called %v", got)
+	}
+	releaseNew()
+	tt.flush()
+	check("after the reply")
 }
 
 func TestHubRestartResetsState(t *testing.T) {

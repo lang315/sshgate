@@ -56,14 +56,6 @@ func TestHostSets(t *testing.T) {
 	if got := PausedHosts(list); !reflect.DeepEqual(got, []string{"c"}) {
 		t.Fatal(got)
 	}
-	dropped := DropOnLock(list)
-	if dropped[0].AutoAllow != nil || *dropped[1].AutoAllow != (hubapi.AutoAllow{Forever: true, Paused: true}) ||
-		*dropped[2].AutoAllow != (hubapi.AutoAllow{Forever: true, Paused: true}) || dropped[3].AutoAllow != nil || dropped[4].AutoAllow != nil {
-		t.Fatalf("%+v", dropped)
-	}
-	if list[0].AutoAllow == nil {
-		t.Fatal("DropOnLock changed its input")
-	}
 	off := ApplyOff(list, "b")
 	if off[1].AutoAllow != nil || off[0].AutoAllow == nil || list[1].AutoAllow == nil {
 		t.Fatal("ApplyOff")
