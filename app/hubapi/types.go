@@ -1,4 +1,4 @@
-// Package hubapi is the typed side of sshgate hub's UI door (protocol 17)
+// Package hubapi is the typed side of sshgate hub's UI door (protocol 18)
 // that the desktop app's screens use.
 package hubapi
 
@@ -271,7 +271,8 @@ type Tunnel struct {
 }
 
 // TunnelState is tunnels.state: Status is "stopped", "starting",
-// "running" or "error" (Error says why); Conns counts the open connections
+// "running", "reconnecting" (its connection dropped; Error says what it
+// waits for) or "error" (Error says why); Conns counts the open connections
 // of a running tunnel.
 type TunnelState struct {
 	Server string `json:"server"`

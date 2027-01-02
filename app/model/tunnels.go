@@ -85,9 +85,13 @@ func FormFor(t *hubapi.Tunnel) TunnelForm {
 	return f
 }
 
-// TunnelLive is a tunnel that runs or is starting: it can be stopped, not
-// edited or deleted.
-func TunnelLive(status string) bool { return status == "running" || status == "starting" }
+// TunnelLive is a tunnel that runs, is starting, or comes back by itself: it
+// can be stopped, not edited or deleted.
+func TunnelLive(status string) bool { return status == "starting" || tunnelUp(status) }
+
+// tunnelUp counts a reconnecting tunnel as running: it will be, unless it is
+// stopped.
+func tunnelUp(status string) bool { return status == "running" || status == "reconnecting" }
 
 // ApplyTunnelState sets the matching row's status, error and conns (an
 // error from before goes); a state for a tunnel not listed changes nothing.
@@ -111,11 +115,11 @@ func ReplayTunnelStates(list []hubapi.TunnelView, events []hubapi.TunnelState) [
 	return list
 }
 
-// RunningTunnels counts server's running tunnels: the host card's badge.
+// RunningTunnels counts server's running and reconnecting tunnels: the host card's badge.
 func RunningTunnels(list []hubapi.TunnelView, server string) int {
 	n := 0
 	for _, t := range list {
-		if t.Server == server && t.Status == "running" {
+		if t.Server == server && tunnelUp(t.Status) {
 			n++
 		}
 	}
@@ -128,7 +132,7 @@ func RunningTunnels(list []hubapi.TunnelView, server string) int {
 func RemoteTunnels(list []hubapi.TunnelView, server string) []string {
 	var out []string
 	for _, t := range list {
-		if t.Server == server && t.Kind == "remote" && t.Status == "running" {
+		if t.Server == server && t.Kind == "remote" && tunnelUp(t.Status) {
 			out = append(out, TunnelSummary(t.Tunnel))
 		}
 	}

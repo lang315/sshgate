@@ -210,7 +210,7 @@ func TestTunnelStartRefusals(t *testing.T) {
 	}
 }
 
-func TestTunnelEndedByServerChangeAndConnectionLoss(t *testing.T) {
+func TestTunnelEndedByServerChange(t *testing.T) {
 	fx := tunnelsHub(t)
 	ctx := context.Background()
 	start := func() string {
@@ -233,10 +233,6 @@ func TestTunnelEndedByServerChangeAndConnectionLoss(t *testing.T) {
 		}
 	}
 	id := start()
-	fx.h.Registry().Close("fs") // the client dies
-	waitErr(id, "connection lost")
-
-	id = start()
 	// Change the port in the vault: the hub ends the tunnel before closing the connection.
 	if err := fx.c.Call(ctx, "servers.save", map[string]any{"original": "fs", "server": map[string]any{
 		"name": "fs", "host": fx.srv.Host, "port": fx.srv.Port + 1, "user": "u", "auth": "agent", "keyPath": "", "aiVisible": false}}, nil); err != nil {
@@ -244,7 +240,7 @@ func TestTunnelEndedByServerChangeAndConnectionLoss(t *testing.T) {
 	}
 	waitErr(id, "server changed")
 	// The tunnels are still saved on the server.
-	if rows := listTunnels(t, fx); len(rows) != 2 {
+	if rows := listTunnels(t, fx); len(rows) != 1 {
 		t.Fatalf("tunnels lost on save: %+v", rows)
 	}
 }

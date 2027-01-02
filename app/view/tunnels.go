@@ -227,8 +227,11 @@ func (a *App) buildTunnelRow(c *ui.Context, tab string, v *tunnelsTab, x hubapi.
 	}
 	live := model.TunnelLive(x.Status)
 	status := model.DisplayText(x.Status)
-	if status == "error" && x.Error != "" {
+	if x.Error != "" { // why it ended, or what a reconnect waits for
 		status = model.DisplayText(x.Error)
+		if x.Status == "reconnecting" {
+			status = "reconnecting: " + status
+		}
 	}
 	conns := ""
 	if x.Status == "running" {
@@ -246,6 +249,8 @@ func (a *App) buildTunnelRow(c *ui.Context, tab string, v *tunnelsTab, x hubapi.
 			switch x.Status {
 			case "running":
 				st.TextColor(tok(c).Ok).Background(tok(c).OkTint).Padding(2, 8).Radius(10)
+			case "reconnecting":
+				st.Background(tok(c).WaitTint).Padding(2, 8).Radius(10)
 			case "error":
 				st.TextColor(th.Danger)
 			}

@@ -16,7 +16,7 @@ import (
 )
 
 // Protocol is the UI door protocol this app speaks.
-const Protocol = 17
+const Protocol = 18
 
 const stderrTail = 50
 
