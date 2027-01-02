@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,7 +127,7 @@ func TestNotesCapCountsOnlyWaitingCommands(t *testing.T) {
 }
 
 // An app that stopped reading keeps no cancelled request pending, which would
-// hold off the idle lock, and leaves none of them in the hub's memory.
+// hold off the idle lock, and leaves no command of theirs in the hub's memory.
 func TestAStalledAppKeepsNoRequestAndNoKey(t *testing.T) {
 	h, _ := newHub(t, &fakeExec{})
 	uiR, hubW := io.Pipe()
@@ -142,7 +143,7 @@ func TestAStalledAppKeepsNoRequestAndNoKey(t *testing.T) {
 		defer close(done)
 		for range 20 {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-			if _, err := h.Exec(ctx, ExecRequest{Client: "c", Server: "vis", Command: "id"}); err == nil || errors.Is(err, broker.ErrTooManyPending) {
+			if _, err := h.Exec(ctx, ExecRequest{Client: "c", Server: "vis", Command: "marker-command"}); err == nil || errors.Is(err, broker.ErrTooManyPending) {
 				t.Errorf("want a cancelled request, got %v", err)
 			}
 			cancel()
@@ -153,17 +154,35 @@ func TestAStalledAppKeepsNoRequestAndNoKey(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("a cancelled request waits for the app")
 	}
-	approvals := 0
-	for _, m := range queued(h.notes.Load()) {
-		if m == "pending" || m == "decided" {
-			approvals++
+	n := h.notes.Load()
+	n.mu.Lock()
+	b, err := json.Marshal(func() (params []any) {
+		for _, m := range n.q {
+			params = append(params, m.params)
 		}
-	}
-	if approvals > 1 { // the first "pending" may be the note being written
-		t.Fatalf("%d approval notes wait", approvals)
+		return params
+	}())
+	n.mu.Unlock()
+	// The first request's "pending" may be the note being written, so its "decided" is whole.
+	if c := strings.Count(string(b), "marker-command"); err != nil || c > 1 {
+		t.Fatalf("%d commands wait, %v", c, err)
 	}
 	if h.lockIfIdle(0); !h.Locked() {
 		t.Fatal("the idle lock did not zero the key")
+	}
+}
+
+// A request the app read from the pending method, and decided before its note
+// went out, must still be reported decided: else its card never goes away.
+func TestNotesDecidedOutlivesItsPending(t *testing.T) {
+	n := newNoteQueue(false)
+	r := broker.Request{ID: "r1", Command: "id"}
+	n.approval(broker.Event{Kind: "pending", Request: r})
+	n.add("autoAllow.off", nil)
+	n.approval(broker.Event{Kind: "decided", Request: r})
+	wantQueued(t, n, "autoAllow.off", "decided")
+	if b, _ := json.Marshal(n.q[1].params); !strings.Contains(string(b), `"id":"r1"`) {
+		t.Fatalf("%s", b)
 	}
 }
 

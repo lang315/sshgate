@@ -89,8 +89,10 @@ func (n *noteQueue) unlock() {
 }
 
 // approval adds the note of a broker event. A request decided before its
-// "pending" went out is dropped with it: the app never knew of it, and an AI
-// client cannot fill the hub's memory behind an app that stopped reading.
+// "pending" went out takes that note with it, so an AI client cannot fill the
+// hub's memory behind an app that stopped reading. Its "decided" still goes
+// out, with the id only: the app may have read the request from the pending
+// method.
 func (n *noteQueue) approval(e broker.Event) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -98,16 +100,14 @@ func (n *noteQueue) approval(e broker.Event) {
 		n.addLocked("pending", pendingNote{e.Request})
 		return
 	}
-	i := slices.IndexFunc(n.q, func(m queuedNote) bool {
+	if i := slices.IndexFunc(n.q, func(m queuedNote) bool {
 		p, ok := m.params.(pendingNote)
 		return ok && p.Request.ID == e.Request.ID
-	})
-	if i < 0 {
-		n.addLocked("decided", map[string]any{"request": e.Request, "decision": e.Decision})
-		return
+	}); i >= 0 {
+		n.q = slices.Delete(n.q, i, i+1)
+		e.Request = broker.Request{ID: e.Request.ID}
 	}
-	n.q = slices.Delete(n.q, i, i+1)
-	n.change.Broadcast() // a flush may wait for it
+	n.addLocked("decided", map[string]any{"request": e.Request, "decision": e.Decision})
 }
 
 type pendingNote struct {
