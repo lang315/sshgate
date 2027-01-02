@@ -155,7 +155,7 @@ type bridgeDownloadInput struct {
 
 type bridgeSecretsInput struct {
 	Server      string   `json:"server" jsonschema:"connection name from list-servers"`
-	Path        string   `json:"path" jsonschema:"existing .env-style file (KEY=value lines) on the server, absolute path; not a symlink"`
+	Path        string   `json:"path" jsonschema:".env-style file (KEY=value lines) on the server, absolute path, created when missing; not a symlink"`
 	Keys        []string `json:"keys" jsonschema:"names of the keys to ask for, 1 to 20, such as PAY_PRIVATE_KEY; names only, never values"`
 	Description string   `json:"description,omitempty" jsonschema:"one sentence on what the secrets are for and where the user finds them; shown to the user (marked unverified) and recorded in the audit log; at most 500 bytes"`
 }
@@ -263,6 +263,7 @@ func (d bridgeDoor) exec(ctx context.Context, req *mcp.CallToolRequest, server, 
 const bridgeInstructions = "sshgate runs commands and moves files on the user's saved SSH servers. Use it instead of ssh or scp in a local shell.\n" +
 	"Start with list-servers (no approval needed) and use the names it returns.\n" +
 	"Pick the tool: exec for a command, sudo-exec for root, upload and download for files, git-push to put a branch on a server, run-ci to test a branch there.\n" +
+	"To run a project's services on another machine and use them here as localhost ports: dev-up, and dev-down when done.\n" +
 	"Never ask for a password or key in chat: request-secrets has the user type it in the app and writes it to a .env-style file on the server.\n" +
 	"Unless a server has auto-allow on, a human approves each step: combine related steps into one command and fill in `description`.\n" +
 	"If a request is denied, do not retry it or work around it; ask the user.\n" +
@@ -272,7 +273,7 @@ const bridgeInstructions = "sshgate runs commands and moves files on the user's 
 // BuildBridgeServer forwards the AI tools to the hub's MCP door over a
 // connection dial supplies. The bridge holds no secrets and no policy; the hub
 // is the single policy point. Each door call dials fresh, so the bridge itself
-// is stateless. git-push and run-ci are the tools with local work: read-only
+// is stateless. git-push, run-ci and dev-up are the tools with local work: read-only
 // git plus git bundle create into a temporary folder they remove, then ordinary
 // uploads and execs the hub decides and audits.
 func BuildBridgeServer(dial func(ctx context.Context) (net.Conn, error)) *mcp.Server {
@@ -427,6 +428,14 @@ func BuildBridgeServer(dial func(ctx context.Context) (net.Conn, error)) *mcp.Se
 	mcp.AddTool(s, &mcp.Tool{Name: "run-ci", Description: runCIDescription},
 		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeRunCIInput) (*mcp.CallToolResult, any, error) {
 			return door.runCI(ctx, req, in), nil, nil
+		})
+	mcp.AddTool(s, &mcp.Tool{Name: "dev-up", Description: devUpDescription},
+		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeDevUpInput) (*mcp.CallToolResult, any, error) {
+			return door.devUp(ctx, req, in), nil, nil
+		})
+	mcp.AddTool(s, &mcp.Tool{Name: "dev-down", Description: devDownDescription},
+		func(ctx context.Context, req *mcp.CallToolRequest, in bridgeDevDownInput) (*mcp.CallToolResult, any, error) {
+			return door.devDown(ctx, req, in), nil, nil
 		})
 	mcp.AddTool(s, &mcp.Tool{Name: "list-servers", Description: "List the saved SSH servers the user has made visible to AI, one per line as `- name (host)`, where host is the server's IP address or hostname; to find a server by its IP, match the host and use its name. " +
 		"A server marked `[locked: unlock the app]` cannot run commands until the user unlocks the app. " +

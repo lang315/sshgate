@@ -74,20 +74,20 @@ sshgate does not know Docker: `up` can start anything.
 
 That is four cards, or one on a host with auto-allow. The answer names the commit and each `127.0.0.1:LOCAL → server REMOTE`. If only step 4 fails, the error says the Stack is running and its ports are not open. Calling `dev-up` again is safe.
 
-**`dev-down {server, description?}`** runs `down`, then closes the Stack's ports. If `down` is denied or fails, the ports stay open and the answer says so.
+**`dev-down {server, description?}`** runs `down` in `dir`, only when `dev-up` made that folder, then closes the Stack's ports. If `down` is denied or fails, the ports stay open and the answer says so.
 
 Send to tab on any step is a tool error, as in `run-ci`.
 
-**First run and `.env`.** `dir` does not exist before the first checkout, so the first `up` may fail for a missing `.env`. The tool description tells the agent to call `request-secrets` for `<dir>/.env` and then `dev-up` again.
+**First run and `.env`.** `dir` does not exist before the first checkout, so the first `up` may fail for a missing `.env`. The tool description tells the agent to call `request-secrets` for `<dir>/.env`, which creates a missing file, and then `dev-up` again.
 
 ### The checkout differs from `run-ci`
 
-The code is shared, with two differences:
+The code is shared, with three differences:
 
 - Its own marker, `.git/sshgate-dev`, and its own bundle name. A `run-ci` folder is refused here and the reverse, so a CI run cannot change files under a running Stack.
 - **No `git clean`.** A container may keep its database in an untracked folder such as `./data`, and a clean would delete it. Files left from older commits are the price.
 
-`checkout -f` still overwrites an untracked file when the commit contains that path.
+**No `checkout -f`** (changed after the review of pull request 3). It deleted a `.env` filled in on the server once git stopped tracking it, and an untracked `data/` when a commit had a file of that name. A plain checkout with `--no-overwrite-ignore` refuses and names the files. The price: a tracked file edited on the server blocks an update that changes it.
 
 ## Hub
 
@@ -147,7 +147,7 @@ The UI door protocol changes: a tunnel's `status` may be `reconnecting`, `pendin
 - Docker publishes on all addresses by default, so `"5432:5432"` on a rented server can put a development database on the internet. The setup guide has the user set this once in the Dev host's `/etc/docker/daemon.json`:
 
   ```json
-  {"default-network-opts": {"bridge": {"com.docker.network.bridge.host_binding_ipv4": "127.0.0.1"}}}
+  {"ip": "127.0.0.1", "default-network-opts": {"bridge": {"com.docker.network.bridge.host_binding_ipv4": "127.0.0.1"}}}
   ```
 
   It applies to networks created after a Docker restart. A compose file that writes `0.0.0.0:` itself is still open. Before Docker 28, other machines on the same local network segment could reach ports published on localhost.
