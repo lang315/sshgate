@@ -57,36 +57,19 @@ func (h *Hub) lockIfIdle(idle time.Duration) {
 		return
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	switch {
 	case h.running > 0:
-		h.mu.Unlock()
 	case h.autoKey != nil:
 		if !h.pastLimitLocked() {
-			h.mu.Unlock()
 			return
 		}
-		note := h.zeroKeyLocked() // first: with autoKey cleared, ending the grants below does not harden again
-		ended := h.endAllGrantsLocked()
-		h.mu.Unlock()
-		if note != nil {
-			note("softLockLimit")
-		}
-		for _, n := range ended {
-			h.grantEnded(n, "soft lock limit")
-		}
+		h.zeroKeyLocked("softLockLimit") // first: with autoKey cleared, ending the grants below does not harden again
+		h.endAllGrantsLocked("soft lock limit")
 	case h.deps.MasterKey == nil, time.Since(h.lastActivity) < idle:
-		h.mu.Unlock()
 	case len(h.grants) > 0:
-		note := h.enterSoftLocked(time.Now().Round(0), "idle")
-		h.mu.Unlock()
-		if note != nil {
-			note("idle")
-		}
+		h.enterSoftLocked(time.Now().Round(0), "idle")
 	default:
-		note := h.zeroKeyLocked()
-		h.mu.Unlock()
-		if note != nil {
-			note("idle")
-		}
+		h.zeroKeyLocked("idle")
 	}
 }

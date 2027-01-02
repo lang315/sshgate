@@ -20,7 +20,7 @@ func revealHub(t *testing.T) (*Hub, string, []byte) {
 	h, path, mk := newEncHub(t, &fakeExec{})
 	h.mu.Lock()
 	h.deps.MasterKey = bytes.Clone(mk)
-	h.unlocked.Store(true)
+	h.setUnlockedLocked()
 	h.mu.Unlock()
 	return h, path, mk
 }

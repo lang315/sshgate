@@ -332,7 +332,7 @@ func TestTransferUnderGrantRunsAuto(t *testing.T) {
 		t.Fatal(err)
 	}
 	ran := make(chan map[string]any, 1)
-	release := fx.h.setAutoSink(func(m string, p any) {
+	release := watchAuto(fx.h, func(m string, p any) {
 		if m == "autoAllow.ran" {
 			ran <- p.(map[string]any)
 		}

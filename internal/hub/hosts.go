@@ -74,8 +74,7 @@ func (h *Hub) CreateVault(pw string) error {
 	}
 	clear(h.deps.MasterKey)
 	h.deps.MasterKey = mk
-	h.lockGen.Add(1)
-	h.unlocked.Store(true)
+	h.setUnlockedLocked()
 	h.lastActivity = time.Now().Round(0)
 	_ = h.renderInboundLocked(nil) // drops a block left by a vault that is gone; a no-op with none
 	h.auditConfig(broker.ConfigRecord{Action: "vaultCreate", KeptServers: kept})
@@ -240,49 +239,21 @@ func (h *Hub) SaveServerWithAutoAllow(original string, in config.ServerInput, mo
 	if moved {
 		h.reg.Supersede(name)
 	}
-	endedOld := h.endGrantLocked(name) || before.AutoAllow
-	if endedOld {
-		h.auditGrantEnded(name, "saved")
+	if h.endGrantLocked(name) || before.AutoAllow {
+		h.grantEnded(name, "saved")
 	}
 	// A rename also ends a grant sitting under the target name (a stray
 	// left by an earlier bug, or of a since-deleted server that reused the
 	// name): recorded and notified under that name, not the old one, since
 	// it isn't the flag or grant this save's own server just had.
-	var endedNew bool
-	if after.Name != name {
-		endedNew = h.endGrantLocked(after.Name)
-		if endedNew {
-			h.auditGrantEnded(after.Name, "saved")
-		}
+	if after.Name != name && h.endGrantLocked(after.Name) {
+		h.grantEnded(after.Name, "saved")
 	}
-	var armNotes []endedNote
 	var armErr error
 	if mode != "" && mode != "off" && reloadErr == nil {
-		armNotes, armErr = h.armLocked(after.Name, mode)
+		armErr = h.armLocked(after.Name, mode)
 	}
 	h.mu.Unlock()
-
-	// Notified before the dialChanged/denyPending cleanup below, not after:
-	// denyPending's broker.Decide fires a "decided" event for the pending
-	// request it just denied, which the UI door forwards to the app as its
-	// own outgoing notification (and o.OnEvent, a test/embedding hook) —
-	// production delivery never calls back into the hub, so this ordering
-	// is about what the app sees when, not a reentrancy race. Moving the
-	// notify here means the app learns the grant ended before it learns the
-	// request it was covering got denied, and before this save's own RPC
-	// reply lands. (A test event sink can reenter SetAutoAllow synchronously
-	// from its own "decided" callback, to reproduce specific interleavings
-	// deterministically; that is a test technique, not something production
-	// event delivery does.)
-	if endedOld {
-		h.notifyGrantEnded(name, "saved")
-	}
-	if endedNew {
-		h.notifyGrantEnded(after.Name, "saved")
-	}
-	for _, n := range armNotes {
-		h.notifyGrantEnded(n.name, n.reason)
-	}
 
 	if moved {
 		h.endServerWork(name)
@@ -326,16 +297,10 @@ func (h *Hub) DeleteServer(name string) error {
 		return reloadErr
 	}
 	h.reg.Supersede(name)
-	had := h.endGrantLocked(name)
-	ended := had || hadFlag
-	if ended {
-		h.auditGrantEnded(name, "deleted")
+	if h.endGrantLocked(name) || hadFlag {
+		h.grantEnded(name, "deleted")
 	}
 	h.mu.Unlock()
-
-	if ended {
-		h.notifyGrantEnded(name, "deleted")
-	}
 	h.endServerWork(name)
 	h.auditConfig(broker.ConfigRecord{Action: "delete", Server: name})
 	return reloadErr // the write itself succeeded
@@ -365,16 +330,10 @@ func (h *Hub) ForgetHostKey(name string) error {
 		return reloadErr
 	}
 	h.reg.Supersede(name)
-	had := h.endGrantLocked(name)
-	ended := had || hadFlag
-	if ended {
-		h.auditGrantEnded(name, "server changed")
+	if h.endGrantLocked(name) || hadFlag {
+		h.grantEnded(name, "server changed")
 	}
 	h.mu.Unlock()
-
-	if ended {
-		h.notifyGrantEnded(name, "server changed")
-	}
 	h.endServerWork(name)
 	h.auditConfig(broker.ConfigRecord{Action: "forgetHostKey", Server: name, OldFingerprint: old})
 	return reloadErr // the write itself succeeded

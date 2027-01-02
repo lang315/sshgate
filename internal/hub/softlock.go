@@ -24,31 +24,16 @@ func (h *Hub) grantNamesLocked() []string {
 	return slices.Sorted(maps.Keys(h.grants))
 }
 
-// lockNote tells the lock sink about one lock-state change; the generation it
-// carries is the one that change made. Call it outside h.mu.
-type lockNote func(reason string)
-
-// lockNoteLocked is the note for the state change just made, with h.mu held:
-// nil when no lock sink is installed.
-func (h *Hub) lockNoteLocked() lockNote {
-	sink, gen := h.lockSink, h.lockGen.Load()
-	if sink == nil {
-		return nil
-	}
-	return func(reason string) { sink(reason, gen) }
-}
-
 // enterSoftLocked locks the UI door and moves the key to autoKey; h.mu is held
 // and at least one grant is live. The audit record is written after h.unlocked
-// is cleared, so it is not pushed to the UI. It returns the lock note to send
-// outside h.mu. The callers are lockIfIdle ("idle") and LockKeepAuto
-// ("manual"); reason goes into the audit record.
-func (h *Hub) enterSoftLocked(now time.Time, reason string) lockNote {
+// is cleared, so it is not pushed to the UI. The callers are lockIfIdle
+// ("idle") and LockKeepAuto ("manual"); reason goes into the lock note and the
+// audit record.
+func (h *Hub) enterSoftLocked(now time.Time, reason string) {
 	h.autoKey, h.deps.MasterKey, h.softLockedAt = h.deps.MasterKey, nil, now
-	h.lockGen.Add(1)
 	h.unlocked.Store(false)
 	h.auditConfig(broker.ConfigRecord{Action: "softLock", Servers: h.grantNamesLocked(), Reason: reason})
-	return h.lockNoteLocked()
+	h.setLockedLocked(reason)
 }
 
 // resolveAutoLocked resolves name for the auto path, with h.mu held. Under
@@ -73,17 +58,12 @@ func (h *Hub) vaultKeyLocked() []byte {
 }
 
 // hardenLocked runs after every removal from h.grants, with h.mu held: the
-// key never outlives the last grant. The sink is called on its own goroutine
-// because the caller still holds h.mu; it only writes to the UI door. Its
-// delivery order against other lock notes is unspecified, so the note carries
-// the generation of this change and the door drops it once the hub has moved on.
+// key never outlives the last grant.
 func (h *Hub) hardenLocked() {
 	if h.autoKey == nil || len(h.grants) > 0 {
 		return
 	}
-	if note := h.zeroKeyLocked(); note != nil {
-		go note("grantsEnded")
-	}
+	h.zeroKeyLocked("grantsEnded")
 }
 
 // lockStatus is status's lock state, read in one section so the two parts

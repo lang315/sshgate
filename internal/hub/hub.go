@@ -4,7 +4,6 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -106,7 +105,7 @@ type ExecResponse struct {
 
 type Hub struct {
 	o       Options
-	mu      sync.Mutex // guards deps.File, deps.MasterKey, storeErr, sinks, lastActivity, running, grants, grantSeq, autoKey, sweptFile, softLockedAt, ranLocked and autoSink; CreateVault, SetAutoAllow, autoAllowOff, SaveServer, DeleteServer and ForgetHostKey each hold it across their own store write, the reload that follows, and ending a server's auto-allow grant, so all of them serialize with each other
+	mu      sync.Mutex // guards deps.File, deps.MasterKey, storeErr, sink, lastActivity, running, grants, grantSeq, autoKey, sweptFile, softLockedAt and ranLocked; CreateVault, SetAutoAllow, autoAllowOff, SaveServer, DeleteServer and ForgetHostKey each hold it across their own store write, the reload that follows, and ending a server's auto-allow grant, so all of them serialize with each other
 	deps    *mcpserver.Deps
 	sink    func(broker.Event)
 	sinkGen uint64 // bumped on every setEventSink; lets release() no-op if superseded
@@ -118,11 +117,8 @@ type Hub struct {
 
 	revealing atomic.Bool // a servers.reveal is deriving; see reveal.go
 
-	inboundErr   string // the last authorized_keys render error, "" when it succeeded; guarded by h.mu
-	storeErr     error  // the last reload's error; guarded by h.mu
-	lockSink     func(reason string, gen uint64)
-	lockGen      atomic.Uint64 // bumped, under h.mu, at every lock-state change; a lock note for an older one is stale
-	lockSinkGen  uint64
+	inboundErr   string            // the last authorized_keys render error, "" when it succeeded; guarded by h.mu
+	storeErr     error             // the last reload's error; guarded by h.mu
 	lastActivity time.Time         // wall clock (Round(0)), so time asleep counts toward the idle lock
 	running      int               // approved AI commands currently executing
 	grants       map[string]*grant // auto-allow; see autoallow.go
@@ -131,12 +127,10 @@ type Hub struct {
 	sweptFile    *config.File      // under soft lock: the vault file the grants were last checked against (sweepGrants); nil before the first sweep of a soft lock and when not soft-locked
 	softLockedAt time.Time         // wall clock (Round(0)), so time asleep counts toward the soft-lock limit
 	ranLocked    map[string]int    // auto runs per server finished while the UI was locked; cleared by TakeRanLocked
-	autoSink     func(method string, params any)
-	autoSinkGen  uint64
 	done         chan struct{}
 	closeOnce    sync.Once
-	unlocked     atomic.Bool                                         // the UI may be served: deps.MasterKey != nil; for auditAppended, which must not take h.mu
-	auditSink    atomic.Pointer[func(seq int, line json.RawMessage)] // see audit.go
+	unlocked     atomic.Bool               // the UI may be served: deps.MasterKey != nil; changed by setUnlockedLocked and setLockedLocked
+	notes        atomic.Pointer[noteQueue] // what the UI door has to send; nil while none is open; see notes.go
 }
 
 // New loads the store if present; a missing store is not an error.
@@ -166,11 +160,8 @@ func New(o Options) (*Hub, error) {
 func (h *Hub) Close() {
 	h.closeOnce.Do(func() {
 		h.mu.Lock()
-		ended := h.endAllGrantsLocked()
+		h.endAllGrantsLocked("hub stopped")
 		h.mu.Unlock()
-		for _, n := range ended {
-			h.grantEnded(n, "hub stopped")
-		}
 		h.endAllTunnels("hub stopped")
 		close(h.done)
 	})
@@ -195,23 +186,6 @@ func (h *Hub) setEventSink(f func(broker.Event)) (release func()) {
 		h.mu.Lock()
 		if h.sinkGen == gen {
 			h.sink = nil
-		}
-		h.mu.Unlock()
-	}
-}
-
-// setLockSink installs f to be told when the vault goes from unlocked to
-// locked; release works like setEventSink's.
-func (h *Hub) setLockSink(f func(reason string, gen uint64)) (release func()) {
-	h.mu.Lock()
-	h.lockSink = f
-	h.lockSinkGen++
-	gen := h.lockSinkGen
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		if h.lockSinkGen == gen {
-			h.lockSink = nil
 		}
 		h.mu.Unlock()
 	}
@@ -271,8 +245,7 @@ func (h *Hub) Unlock(pw string) error {
 	h.deps.MasterKey = mk
 	clear(h.autoKey)
 	h.autoKey, h.sweptFile, h.softLockedAt = nil, nil, time.Time{}
-	h.lockGen.Add(1)
-	h.unlocked.Store(true)
+	h.setUnlockedLocked()
 	h.lastActivity = time.Now().Round(0)
 	_ = h.renderInboundLocked(f.Inbound) // reconcile the file with the vault; a failure shows as fileError, not as a failed unlock
 	return nil
@@ -287,49 +260,35 @@ func (h *Hub) Lock() { h.lockWithReason("manual") }
 func (h *Hub) LockKeepAuto() {
 	h.sweepGrants(time.Now()) // an expired grant is ended, as on the idle tick, and is not live
 	h.mu.Lock()
-	var note lockNote
+	defer h.mu.Unlock()
 	switch {
 	case h.deps.MasterKey == nil:
 	case len(h.grants) > 0:
-		note = h.enterSoftLocked(time.Now().Round(0), "manual")
+		h.enterSoftLocked(time.Now().Round(0), "manual")
 	default:
-		note = h.zeroKeyLocked() // no grant to end
-	}
-	h.mu.Unlock()
-	if note != nil {
-		note("manual")
+		h.zeroKeyLocked("manual") // no grant to end
 	}
 }
 
-// lockWithReason zeroes the key and, if the vault was unlocked, tells the
-// lock sink. The sink runs outside h.mu.
+// lockWithReason zeroes the key and ends every grant.
 func (h *Hub) lockWithReason(reason string) {
 	h.mu.Lock()
-	note := h.zeroKeyLocked()
-	ended := h.endAllGrantsLocked()
-	h.mu.Unlock()
-	if note != nil {
-		note(reason)
-	}
-	for _, n := range ended {
-		h.grantEnded(n, "locked")
-	}
+	defer h.mu.Unlock()
+	h.zeroKeyLocked(reason)
+	h.endAllGrantsLocked("locked")
 }
 
-// zeroKeyLocked drops both keys with h.mu held, ending a soft lock too. It
-// returns the lock note to send (outside h.mu) if either key was present, else
-// nil.
-func (h *Hub) zeroKeyLocked() lockNote {
+// zeroKeyLocked drops both keys with h.mu held, ending a soft lock too, and
+// tells the app if either was present.
+func (h *Hub) zeroKeyLocked(reason string) {
 	if h.deps.MasterKey == nil && h.autoKey == nil {
-		return nil
+		return
 	}
 	clear(h.deps.MasterKey)
 	h.deps.MasterKey = nil
 	clear(h.autoKey)
 	h.autoKey, h.sweptFile, h.softLockedAt = nil, nil, time.Time{}
-	h.lockGen.Add(1)
-	h.unlocked.Store(false)
-	return h.lockNoteLocked()
+	h.setLockedLocked(reason)
 }
 
 func (h *Hub) Locked() bool {
@@ -567,14 +526,10 @@ func (h *Hub) resolveForAuto(name string) (sshx.DialConfig, error) {
 		}
 		err = &hiddenError{ai: ErrConnFailed, detail: err}
 	}
-	ended := !errors.Is(err, ErrLocked) && h.endGrantLocked(name)
-	if ended {
-		h.auditGrantEnded(name, "server changed")
+	if !errors.Is(err, ErrLocked) && h.endGrantLocked(name) {
+		h.grantEnded(name, "server changed")
 	}
 	h.mu.Unlock()
-	if ended {
-		h.notifyGrantEnded(name, "server changed")
-	}
 	return sshx.DialConfig{}, err
 }
 

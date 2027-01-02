@@ -11,26 +11,13 @@ import (
 
 // auditAppended is the audit log's OnAppend callback. It runs on whichever
 // goroutine wrote the record, sometimes with h.mu held (CreateVault,
-// SaveServer, SetAutoAllow, a grant ending), so it takes no hub lock: the
-// lock state and the sink are atomics. Nothing is sent while locked.
-// ponytail: the UI door's sink queues on a 256-slot channel drained by one
-// goroutine, so this never waits on the pipe; when the reader is 256 records
-// behind, new records are dropped (the renderer dedupes by seq and Refreshes).
+// SaveServer, SetAutoAllow, a grant ending), so it takes no hub lock and never
+// waits on the pipe. Nothing is sent while locked.
 func (h *Hub) auditAppended(seq int, line json.RawMessage) {
 	if !h.unlocked.Load() {
 		return
 	}
-	if f := h.auditSink.Load(); f != nil {
-		(*f)(seq, line)
-	}
-}
-
-// setAuditSink installs f for audit.appended; release clears it only while
-// it is still f, like setEventSink's.
-func (h *Hub) setAuditSink(f func(seq int, line json.RawMessage)) (release func()) {
-	p := &f
-	h.auditSink.Store(p)
-	return func() { h.auditSink.CompareAndSwap(p, nil) }
+	h.note("audit.appended", map[string]any{"seq": seq, "record": line})
 }
 
 var (

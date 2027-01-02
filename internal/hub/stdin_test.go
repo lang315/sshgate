@@ -49,7 +49,7 @@ func TestExecStdinAutoPath(t *testing.T) {
 		params map[string]any
 	}
 	calls := make(chan call, 1)
-	release := h.setAutoSink(func(method string, params any) { calls <- call{method, params.(map[string]any)} })
+	release := watchAuto(h, func(method string, params any) { calls <- call{method, params.(map[string]any)} })
 	defer release()
 	if _, err := h.Exec(context.Background(), ExecRequest{Server: "vis", Command: "cat > f", Stdin: "abcd"}); err != nil {
 		t.Fatal(err)

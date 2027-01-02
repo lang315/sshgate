@@ -845,7 +845,7 @@ func TestAutoAllowSink(t *testing.T) {
 		params any
 	}
 	calls := make(chan call, 4)
-	release := h.setAutoSink(func(method string, params any) {
+	release := watchAuto(h, func(method string, params any) {
 		raw, err := os.ReadFile(filepath.Join(filepath.Dir(path), "audit.jsonl"))
 		if err != nil {
 			t.Error(err)
@@ -1138,7 +1138,7 @@ func TestSetAutoAllowReloadFailureEndsOldForeverGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := make(chan map[string]string, 1)
-	release := h.setAutoSink(func(method string, params any) {
+	release := watchAuto(h, func(method string, params any) {
 		if method == "autoAllow.off" {
 			calls <- params.(map[string]string)
 		}
@@ -1294,7 +1294,7 @@ func TestAutoExecRunsWithoutApproval(t *testing.T) {
 		params map[string]any
 	}
 	calls := make(chan call, 1)
-	release := h.setAutoSink(func(method string, params any) {
+	release := watchAuto(h, func(method string, params any) {
 		raw, err := os.ReadFile(filepath.Join(filepath.Dir(path), "audit.jsonl"))
 		if err != nil {
 			t.Error(err)
@@ -1394,7 +1394,7 @@ func TestSudoExecNeedsOptIn(t *testing.T) {
 		params map[string]any
 	}
 	calls := make(chan call, 1)
-	release := h.setAutoSink(func(method string, params any) { calls <- call{method, params.(map[string]any)} })
+	release := watchAuto(h, func(method string, params any) { calls <- call{method, params.(map[string]any)} })
 	defer release()
 
 	if _, err := h.Exec(context.Background(), ExecRequest{Server: "vis", Command: "id", Sudo: true, Description: "d"}); err != nil {
@@ -1704,7 +1704,7 @@ func TestAutoExecErrorKeepsApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := make(chan map[string]any, 1)
-	release := h.setAutoSink(func(method string, params any) {
+	release := watchAuto(h, func(method string, params any) {
 		if method == "autoAllow.ran" {
 			calls <- params.(map[string]any)
 		}
@@ -1794,7 +1794,7 @@ func TestAutoCommandCut(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := make(chan map[string]any, 1)
-	release := h.setAutoSink(func(method string, params any) {
+	release := watchAuto(h, func(method string, params any) {
 		if method == "autoAllow.ran" {
 			calls <- params.(map[string]any)
 		}

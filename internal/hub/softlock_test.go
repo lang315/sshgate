@@ -24,8 +24,7 @@ import (
 func softLockForTest(h *Hub) {
 	h.mu.Lock()
 	h.autoKey, h.deps.MasterKey, h.softLockedAt = h.deps.MasterKey, nil, time.Now().Round(0)
-	h.lockGen.Add(1)
-	h.unlocked.Store(false)
+	h.setLockedLocked("idle")
 	h.mu.Unlock()
 }
 
@@ -51,9 +50,9 @@ func stateOf(h *Hub) lockState {
 
 func captureLocks(h *Hub) chan string {
 	c := make(chan string, 8)
-	h.setLockSink(func(reason string, gen uint64) {
-		if gen == h.lockGen.Load() { // as the door does
-			c <- reason
+	watchNotes(h, func(method string, params any) {
+		if method == "locked" {
+			c <- params.(map[string]any)["reason"].(string)
 		}
 	})
 	return c
@@ -434,7 +433,7 @@ func TestExecUnderSoftLockRunsAuto(t *testing.T) {
 		t.Fatal(err)
 	}
 	ran := make(chan string, 4)
-	defer h.setAutoSink(func(method string, _ any) { ran <- method })()
+	defer watchAuto(h, func(method string, _ any) { ran <- method })()
 	idleNow(h)
 	if _, err := h.Exec(context.Background(), ExecRequest{Server: "vis", Command: "ls"}); err != nil {
 		t.Fatalf("exec on a granted host under soft lock: %v", err)
@@ -791,60 +790,6 @@ func TestExecUnderSoftLockDecryptsWithAutoKey(t *testing.T) {
 	_, recs := readAudit(t, path)
 	if rec := findAutoRecord(t, recs); rec["outcome"] != "allowed" || rec["approval"] != "auto" {
 		t.Fatalf("audit: %v", rec)
-	}
-}
-
-// A lock note carries the generation of its own state change; the door drops
-// one the hub has since left.
-func TestStaleLockNoteIsDropped(t *testing.T) {
-	h, _ := newHub(t, &fakeExec{})
-	if err := h.SetAutoAllow("vis", "15m"); err != nil {
-		t.Fatal(err)
-	}
-	c, notes := startUIRaw(t, h)
-	if err := c.Call(context.Background(), "status", nil, nil); err != nil { // the door is up
-		t.Fatal(err)
-	}
-	idleNow(h)
-	if r := waitLockedNote(t, notes); r != "idle" {
-		t.Fatalf("reason = %q", r)
-	}
-	h.mu.Lock()
-	sink, stale := h.lockSink, h.lockGen.Load()
-	h.mu.Unlock()
-	if err := h.Unlock("pw"); err != nil {
-		t.Fatal(err)
-	}
-	sink("grantsEnded", stale)
-	select {
-	case n := <-notes:
-		t.Fatalf("a stale lock note arrived: %s %s", n.method, n.params)
-	case <-time.After(200 * time.Millisecond):
-	}
-
-	h.Lock() // also ends the grant, which sends autoAllow.off after locked
-	if r := waitLockedNote(t, notes); r != "manual" {
-		t.Fatalf("reason = %q", r)
-	}
-	h.mu.Lock()
-	cur := h.lockGen.Load()
-	h.mu.Unlock()
-	sink("current", cur)
-	sink("stale", stale)
-	var locked []string
-	for deadline := time.After(300 * time.Millisecond); ; {
-		select {
-		case n := <-notes:
-			if n.method == "locked" {
-				locked = append(locked, string(n.params))
-			}
-			continue
-		case <-deadline:
-		}
-		break
-	}
-	if !reflect.DeepEqual(locked, []string{`{"reason":"current"}`}) {
-		t.Fatalf("locked notes after a lock = %v, want only the current one", locked)
 	}
 }
 
