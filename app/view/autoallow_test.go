@@ -2,6 +2,7 @@ package view
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -157,7 +158,7 @@ func TestSaveAsksOnlyWhenItArms(t *testing.T) {
 
 func TestEnableWaitsThenSavesTheMode(t *testing.T) {
 	a, tt, d, c := confirmApp(t, autoBox(), "15 min", "24h")
-	if !tt.HasText("Auto-allow AI commands on box") || !tt.HasText("sudo-exec still asks.") || !tt.HasText("including commands planted by what it reads") {
+	if !tt.HasText("Auto-allow AI commands on box") || !tt.HasText("sudo-exec, request-secrets, opening ports") || !tt.HasText("because text it read planted a command") {
 		t.Fatalf("dialog: %q", tt.Texts())
 	}
 	ends := regexp.MustCompile(`^For 15 min \(ends at \d{1,2}:\d{2}\)$`)
@@ -237,10 +238,70 @@ func TestConfirmTextFollowsTheLimit(t *testing.T) {
 	}
 }
 
+// The consent names all a grant covers, what it does not, and the risks the
+// account and this computer take.
+func TestConfirmNamesLimitsAndRisks(t *testing.T) {
+	_, tt, _, _ := confirmApp(t, autoBox(), "15 min", "24h")
+	for _, want := range []string{
+		"Any command this account can run on box, and copying files between it and the folder the AI works in on this computer.",
+		"delete or change anything", "prompt injection", "copy any file there, such as .env, to this host", "only recognised secrets are masked",
+		"stays after auto-allow ends", "Any program running as your user on this computer can use this access too.",
+		"sudo-exec, request-secrets, opening ports, and a 3rd command or copy while 2 run. While the app is locked, these fail instead.",
+	} {
+		if !tt.HasText(want) {
+			t.Errorf("missing %q in %q", want, tt.Texts())
+		}
+	}
+}
+
+// In the smallest window the buttons and the root check's answer stay in view,
+// and Enable waits until the rest has been scrolled into view.
+func TestConfirmInTheSmallestWindow(t *testing.T) {
+	d := &fakeDoor{status: hubapi.Status{HasVault: true, SoftLockLimit: "24h"}, servers: []hubapi.Server{autoBox()}, check: &hubapi.AutoCheck{UID: 0}}
+	for i := range 8 {
+		d.tunnels = append(d.tunnels, hubapi.TunnelView{Server: "box", Tunnel: hubapi.Tunnel{ID: fmt.Sprintf("r%d", i), Kind: "remote", ListenPort: 2000 + i, TargetHost: "localhost", TargetPort: 80}, Status: "running"})
+	}
+	_, tt, c, _ := newApp(t, d)
+	tt.SetSize(800, 1200)
+	tt.flush()
+	clickT(t, tt, "Edit box")
+	openAI(t, tt)
+	choose(t, tt, "Off", "Until turned off")
+	clickT(t, tt, "Allow on root hosts")
+	clickT(t, tt, "Also auto-allow sudo-exec")
+	clickT(t, tt, "Save")
+	tt.SetSize(900, 500)
+	tt.flush()
+	pass(c, tt)
+	for _, b := range []string{"Enable", "Cancel", "This is root access: the AI can do anything on this host."} {
+		if r, ok := tt.Find(b); !ok || r.Y < 0 || r.Y+r.H > 500 {
+			t.Errorf("%s at %+v (found %v), outside a 500 high window", b, r, ok)
+		}
+	}
+	clickT(t, tt, "Enable")
+	tt.flush()
+	if hasCall(d, "servers.save") || !tt.HasText("Scroll down to read the rest") {
+		t.Fatalf("Enable worked with text below the fold: %q", tt.Texts())
+	}
+	tt.Scroll(450, 200, 0, 5000)
+	tt.Frame()
+	clickT(t, tt, "Enable")
+	tt.flush()
+	if hasCall(d, "servers.save") || tt.HasText("Scroll down to read the rest") {
+		t.Fatal("Enable did not wait once the text was read")
+	}
+	pass(c, tt)
+	clickT(t, tt, "Enable")
+	tt.flush()
+	if !hasCall(d, "servers.save") {
+		t.Fatal("Enable did nothing after the text was read")
+	}
+}
+
 func TestConfirmWarnsOnlyForNewOptIns(t *testing.T) {
-	root := "Allowing root: the AI runs as root, and a command it plants can capture sudo or su passwords you type or store"
+	root := "Allowing root: on a root login or a su host the AI runs as root, and a command it plants can capture sudo or su passwords you type or store"
 	sudoNew := "sudo-exec will run without asking: the AI has full root on this host"
-	still, too := "sudo-exec still asks.", "sudo-exec also runs without asking on this host, the same as plain exec."
+	still, too := "sudo-exec, request-secrets", "sudo-exec also runs without asking on this host, the same as plain exec."
 	_, tt, _, _ := autoApp(t, autoBox(), "24h")
 	choose(t, tt, "Off", "15 min")
 	clickT(t, tt, "Allow on root hosts")
@@ -254,7 +315,7 @@ func TestConfirmWarnsOnlyForNewOptIns(t *testing.T) {
 	s := autoBox()
 	s.AutoAllowRoot, s.AutoAllowSudo = true, true
 	_, tt, _, _ = confirmApp(t, s, "15 min", "24h")
-	if tt.HasText(root) || tt.HasText(sudoNew) || tt.HasText(still) || !tt.HasText(too) {
+	if tt.HasText(root) || tt.HasText(sudoNew) || tt.HasText(still) || !tt.HasText(too) || !tt.HasText("Root hosts are allowed here: a command the AI plants can capture") {
 		t.Fatalf("already ticked: %q", tt.Texts())
 	}
 }
@@ -270,9 +331,12 @@ func TestRootCheckRestartsTheDelay(t *testing.T) {
 	choose(t, tt, "Off", "15 min")
 	clickT(t, tt, "Save")
 	pass(c, tt)
+	if !tt.HasText("Checking whether this account has root access…") {
+		t.Fatal(tt.Texts())
+	}
 	close(gate)
 	tt.flush()
-	if !tt.HasText("This is root access: the AI can do anything on this host.") {
+	if !tt.HasText("This is root access: the AI can do anything on this host. sudo-exec asking does not limit it.") || tt.HasText("Checking whether") {
 		t.Fatal(tt.Texts())
 	}
 	clickT(t, tt, "Enable")
@@ -311,7 +375,7 @@ func TestRefusedHostCannotEnable(t *testing.T) {
 	d.resetCalls()
 	clickT(t, tt, "Save")
 	tt.flush()
-	if !tt.HasText("Auto-allow is not available here: root login") || tt.HasText("sudo-exec still asks.") || hasCall(d, "servers.autoAllowCheck") {
+	if !tt.HasText("Auto-allow is not available here: root login") || tt.HasText("Still asks you") || hasCall(d, "servers.autoAllowCheck") {
 		t.Fatalf("texts %q, calls %v", tt.Texts(), d.callList())
 	}
 	pass(c, tt)
