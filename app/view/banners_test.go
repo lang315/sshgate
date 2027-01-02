@@ -7,7 +7,7 @@ import (
 	"github.com/lang315/sshgate/app/hubapi"
 )
 
-const pausedBox = "Auto-allow is paused on box. Once resumed, the AI keeps running there while the app is locked."
+const pausedBox = "Auto-allow is paused on box. Once resumed, the AI runs commands there without asking, also while the app is locked."
 
 func pausedApp(t *testing.T) (*App, *tester, *fakeDoor, *clock) {
 	s := autoBox()
