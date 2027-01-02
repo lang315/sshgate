@@ -124,9 +124,8 @@ func changes(a, b config.Server, in config.ServerInput) []string {
 	return out
 }
 
-// writeKeyLocked is writeKey with h.mu held: SaveServer, DeleteServer and
-// ForgetHostKey call it directly since their own write, reload and grant-end
-// all run in one h.mu section (writeKey's own Lock would deadlock there).
+// writeKeyLocked returns a copy of the master key for a store write, or why
+// none may happen; h.mu is held.
 func (h *Hub) writeKeyLocked() ([]byte, error) {
 	switch {
 	case h.deps.MasterKey != nil:
