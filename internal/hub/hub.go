@@ -675,63 +675,22 @@ func (h *Hub) Exec(ctx context.Context, r ExecRequest) (ExecResponse, error) {
 		return ExecResponse{}, ErrLocked
 	}
 
-	submitted := time.Now()
-	d, err := h.broker.Submit(ctx, req)
-	if err != nil {
-		return ExecResponse{}, err // ErrTooManyPending, or ctx.Err() when withdrawn
-	}
-	base.WaitMs = time.Since(submitted).Milliseconds()
-	switch d.Outcome {
-	case broker.Expired:
-		base.Outcome = string(broker.Expired)
-		h.record(base)
-		return ExecResponse{}, ErrExpired
-	case broker.Denied:
-		base.Outcome, base.Reason = string(broker.Denied), d.Reason
-		h.record(base)
-		return ExecResponse{}, &DeniedError{Reason: d.Reason}
-	case broker.SentToTab:
-		base.Outcome = string(broker.SentToTab)
-		h.record(base)
+	ap, err := h.approve(ctx, ask{req: req, dc: dc, expired: ErrExpired, tab: true, hold: runningHold,
+		audit: func(outcome, reason string, waitMs int64) {
+			base.Outcome, base.Reason, base.WaitMs = outcome, reason, waitMs
+			h.record(base)
+		}})
+	if errors.Is(err, errSentToTab) {
 		return ExecResponse{Stdout: mcpserver.SentToTabText}, nil
 	}
-
-	// Approved: count as running so the idle auto-lock waits for it, but only
-	// for runningHold. AI traffic never touches lastActivity: the idle clock is
-	// UI input only.
-	h.mu.Lock()
-	h.running++
-	h.mu.Unlock()
-	release := sync.OnceFunc(func() {
-		h.mu.Lock()
-		h.running--
-		h.mu.Unlock()
-	})
-	defer release()
-	defer time.AfterFunc(runningHold, release).Stop()
-
-	if ctx.Err() != nil {
-		base.Outcome = string(broker.ApprovedButCancelled)
-		h.record(base)
-		return ExecResponse{}, ctx.Err()
-	}
-	dc2, err := h.resolveForAI(r.Server)
 	if err != nil {
-		base.Outcome, base.Reason = "error", red.Redact(detail(err))
-		h.record(base)
-		fmt.Fprintf(os.Stderr, "hub: resolve %q: %s\n", r.Server, base.Reason)
 		return ExecResponse{}, err
 	}
-	if target(dc2) != target(dc) || dc2.HostKey != dc.HostKey {
-		base.Outcome = "error"
-		base.Reason = fmt.Sprintf("server changed: approved %s %s, now %s %s", target(dc), dc.HostKey, target(dc2), dc2.HostKey)
-		h.record(base)
-		return ExecResponse{}, ErrServerChanged
-	}
-	// Secrets may have changed on a reload during the wait; mask both sets.
-	red = redactorFor(dc, dc2)
+	defer ap.release()
+	red = ap.red
+	base.WaitMs = ap.waitMs
 	base.Command, base.Description, base.Stdin = red.Redact(cmd), red.Redact(r.Description), red.Redact(r.Stdin)
-	return h.run(ctx, r.Server, dc2, cmd, r.Stdin, r.Sudo, timeout, base, red)
+	return h.run(ctx, r.Server, ap.dc, cmd, r.Stdin, r.Sudo, timeout, base, red)
 }
 
 // run executes cmd on name with dc, audits base (Outcome, exit code, sizes,
