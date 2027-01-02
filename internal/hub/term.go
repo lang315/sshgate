@@ -140,7 +140,7 @@ func registerTermMethods(s *rpc.Server, h *Hub) (closeAll func() int) {
 			})
 		if err != nil {
 			release()
-			if res := h.hostKeyResult(p.Server, dc, trust, err); res != nil {
+			if res := h.hostKeyResult(p.Server, mgr, dc, trust, err); res != nil {
 				return res, nil
 			}
 			return nil, err
@@ -149,7 +149,7 @@ func registerTermMethods(s *rpc.Server, h *Hub) (closeAll func() int) {
 			if err := h.recordTrust(p.Server, dc); err != nil {
 				release() // first, so the close below sends no term.exit
 				t.Close()
-				h.Registry().Close(p.Server)
+				h.Registry().Drop(p.Server, mgr)
 				return nil, err
 			}
 		}
@@ -284,14 +284,14 @@ func registerTermMethods(s *rpc.Server, h *Hub) (closeAll func() int) {
 // any other error. Nothing was opened or recorded on these paths. After a
 // trusted retry a different key is asked about again, never reported as a
 // mismatch: the user never confirmed that pin.
-func (h *Hub) hostKeyResult(name string, dc sshx.DialConfig, trusting bool, err error) map[string]any {
+func (h *Hub) hostKeyResult(name string, mgr *sshx.Manager, dc sshx.DialConfig, trusting bool, err error) map[string]any {
 	var unknown *sshx.HostKeyUnknownError
 	var mismatch *sshx.HostKeyMismatchError
 	switch {
 	case errors.As(err, &unknown):
 		return h.unknownResult(name, dc, unknown.Fingerprint, unknown.KeyType, unknown.Key)
 	case errors.As(err, &mismatch) && trusting:
-		h.reg.Close(name)
+		h.reg.Drop(name, mgr)
 		return h.unknownResult(name, dc, mismatch.Presented, mismatch.KeyType, mismatch.Key)
 	case errors.As(err, &mismatch):
 		return map[string]any{"status": "hostKeyMismatch", "server": name, "host": dc.Host, "port": dc.Port, "user": dc.User,

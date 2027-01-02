@@ -56,11 +56,11 @@ func (h *Hub) enterSoftLocked(now time.Time, reason string) lockNote {
 // runs on a copy of deps that carries it.
 func (h *Hub) resolveAutoLocked(name string) (sshx.DialConfig, error) {
 	if h.autoKey == nil {
-		return h.deps.Resolve(name)
+		return h.resolveLocked(name)
 	}
 	d := *h.deps
 	d.MasterKey = h.autoKey
-	return d.Resolve(name)
+	return h.stampLocked(name, &d)
 }
 
 // vaultKeyLocked is the key the vault file is checked against: the master

@@ -3,6 +3,7 @@ package sshx
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/lang315/sshgate/internal/sshx/sshtest"
 )
@@ -108,5 +109,40 @@ func TestRegistryKeepsLearnedManagerForEmptyPin(t *testing.T) {
 	sess.Close()
 	if r.Get("a", cfg) != m1 {
 		t.Fatal("empty-pin caller replaced the manager that learned a pin")
+	}
+}
+
+// Supersede refuses settings read before it, without touching a connection
+// made with the new ones; CloseStale ends only what is older.
+func TestRegistrySupersede(t *testing.T) {
+	r := NewRegistry()
+	old := DialConfig{Host: "h", Port: 1, User: "u", Epoch: r.Epoch("x")}
+	m := r.Get("x", old)
+	r.Supersede("x")
+	now := old
+	now.Epoch = r.Epoch("x")
+	stale := r.Get("x", old)
+	if _, err := stale.Client(); stale == m || !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("old settings after Supersede: %v", err)
+	}
+	stale.StartKeepalive(time.Hour, nil)
+	if stale.kaStop != nil {
+		t.Fatal("a refused manager keeps a goroutine")
+	}
+	r.CloseStale("x")
+	if _, err := m.Client(); !errors.Is(err, ErrConfigChanged) {
+		t.Fatalf("the old manager still dials: %v", err)
+	}
+	fresh := r.Get("x", now) // the same settings, read again
+	r.CloseStale("x")
+	r.Get("x", old)
+	if r.Get("x", now) != fresh || fresh.retired.Load() {
+		t.Fatal("the new connection was dropped")
+	}
+	other := now
+	other.Password = "changed outside the hub"
+	r.Get("x", other)
+	if !fresh.retired.Load() {
+		t.Fatal("a replaced manager can still dial")
 	}
 }

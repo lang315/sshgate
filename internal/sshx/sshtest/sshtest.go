@@ -45,7 +45,7 @@ type Server struct {
 	sftpStats          int                // SFTP stat and fstat requests so far
 	sftpLive           int                // accepted sftp channels (served or stalled) not yet closed
 	conns              int                // SSH connections that finished the handshake
-	live               map[*ssh.ServerConn]bool
+	live               map[net.Conn]bool
 	refuseAuth         bool           // every login is refused
 	authTries          int            // logins refused by refuseAuth
 	hangUp             bool           // a refused login also closes its connection
@@ -279,6 +279,15 @@ func (s *Server) login(conn net.Conn) error {
 func (s *Server) sftpLiveAdd(n int) { s.mu.Lock(); s.sftpLive += n; s.mu.Unlock() }
 
 func (s *Server) serveConn(nc net.Conn, cfg *ssh.ServerConfig) {
+	// Before the handshake: a client can be done with it, and a test drop the
+	// connection, before NewServerConn returns here.
+	s.mu.Lock()
+	if s.live == nil {
+		s.live = map[net.Conn]bool{}
+	}
+	s.live[nc] = true
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); delete(s.live, nc); s.mu.Unlock() }()
 	cfg.PasswordCallback = func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) { return nil, s.login(nc) }
 	cfg.PublicKeyCallback = func(ssh.ConnMetadata, ssh.PublicKey) (*ssh.Permissions, error) { return nil, s.login(nc) }
 	conn, chans, reqs, err := ssh.NewServerConn(nc, cfg)
@@ -288,12 +297,7 @@ func (s *Server) serveConn(nc net.Conn, cfg *ssh.ServerConfig) {
 	}
 	s.mu.Lock()
 	s.conns++
-	if s.live == nil {
-		s.live = map[*ssh.ServerConn]bool{}
-	}
-	s.live[conn] = true
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.live, conn); s.mu.Unlock() }()
 	go func() { <-s.done; conn.Close() }()
 	go s.globalRequests(conn, reqs)
 	for nch := range chans {

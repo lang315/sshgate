@@ -557,6 +557,8 @@ func (h *Hub) connectTunnel(def config.Tunnel, server string, dc sshx.DialConfig
 		return nil, nil, &tunnelFail{msg: "open a terminal to this host once to trust its host key", detail: err, dial: true}
 	case errors.Is(err, sshx.ErrHostKeyMismatch):
 		return nil, nil, &tunnelFail{msg: "host key changed", detail: err, dial: true}
+	case errors.Is(err, sshx.ErrConfigChanged): // a redial reads the server again
+		return nil, nil, &tunnelFail{msg: "server changed", detail: err, retry: true, dial: true}
 	case err != nil:
 		return nil, nil, &tunnelFail{msg: "connection failed", detail: err, retry: networkError(err), dial: true}
 	}
@@ -589,8 +591,8 @@ func (h *Hub) connectTunnel(def config.Tunnel, server string, dc sshx.DialConfig
 	return client, fwd, nil
 }
 
-// networkError is a dial that failed on the way to the server, or that an
-// edit of the server cut short. A refused login is not one.
+// networkError is a dial that failed on the way to the server. A refused
+// login is not one.
 func networkError(err error) bool {
 	var login *sshx.LoginError
 	if errors.As(err, &login) {

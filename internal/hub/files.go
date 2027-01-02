@@ -122,14 +122,14 @@ func registerFileMethods(s *rpc.Server, h *Hub) (closeAll func()) {
 		mgr.StartKeepalive(30*time.Second, nil)
 		c, err := mgr.SFTP()
 		if err != nil {
-			if res := h.hostKeyResult(p.Server, dc, trust, err); res != nil {
+			if res := h.hostKeyResult(p.Server, mgr, dc, trust, err); res != nil {
 				return res, nil
 			}
 			return nil, err
 		}
 		if trust {
 			if err := h.recordTrust(p.Server, dc); err != nil {
-				h.Registry().Close(p.Server)
+				h.Registry().Drop(p.Server, mgr)
 				return nil, err
 			}
 		}

@@ -518,8 +518,16 @@ func (h *Hub) resolveForTerm(name string) (sshx.DialConfig, error) {
 	return h.resolveLocked(name)
 }
 
+// resolveLocked stamps what it read, under the h.mu a server change holds
+// too, so that the change can refuse it (Registry.Supersede).
 func (h *Hub) resolveLocked(name string) (sshx.DialConfig, error) {
-	return h.deps.Resolve(name)
+	return h.stampLocked(name, h.deps)
+}
+
+func (h *Hub) stampLocked(name string, d *mcpserver.Deps) (sshx.DialConfig, error) {
+	dc, err := d.Resolve(name)
+	dc.Epoch = h.reg.Epoch(name)
+	return dc, err
 }
 
 // resolveForAI checks the server (exists, AIVisible, unlocked, pinned) and
@@ -582,6 +590,8 @@ func forAI(err error) error {
 	switch {
 	case errors.Is(err, sshx.ErrHostKeyMismatch):
 		return ErrHostKeyFailed
+	case errors.Is(err, sshx.ErrConfigChanged):
+		return ErrServerChanged
 	case errors.Is(err, sshx.ErrTimeout), errors.Is(err, config.ErrStdinSudo):
 		return err
 	case errors.Is(err, sshx.ErrStdinUnsupported):
