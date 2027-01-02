@@ -264,7 +264,7 @@ func TestMakeBundleIgnoresGitEnv(t *testing.T) {
 }
 
 // gitDoor serves upload and exec like the MCP door and records each call.
-func gitDoor(t *testing.T, uploadResp any, uploadErr string, exitCode int) (func(context.Context) (net.Conn, error), func() [][2]any) {
+func gitDoor(t *testing.T, uploadResp any, uploadErr string, exitCode int, stdout ...string) (func(context.Context) (net.Conn, error), func() [][2]any) {
 	var mu sync.Mutex
 	var calls [][2]any
 	dial := func(context.Context) (net.Conn, error) {
@@ -286,7 +286,7 @@ func gitDoor(t *testing.T, uploadResp any, uploadErr string, exitCode int) (func
 		})
 		s.HandleRequest("exec", func(_ context.Context, raw json.RawMessage) (any, error) {
 			record("exec", raw)
-			return map[string]any{"exitCode": exitCode, "stdout": "", "stderr": ""}, nil
+			return map[string]any{"exitCode": exitCode, "stdout": strings.Join(stdout, ""), "stderr": ""}, nil
 		})
 		go s.Serve(context.Background(), server, server)
 		return client, nil
@@ -363,6 +363,20 @@ func TestGitPushNotFastForward(t *testing.T) {
 	res = callTool(t, BuildBridgeServer(dial), "git-push", map[string]any{"server": "vis", "remote": "/srv/app", "create": true})
 	if res.IsError || !strings.Contains(text(res), "hint: if the folder already exists, call git-push without create") {
 		t.Fatalf("create: %v %q", res.IsError, text(res))
+	}
+}
+
+// Send to tab answers exit code 0 for a git command that did not run here.
+func TestGitPushSentToTabIsAnError(t *testing.T) {
+	repo := gitRepo(t)
+	t.Chdir(repo)
+	dial, _ := gitDoor(t, oneFile, "", 0, SentToTabText)
+	for _, create := range []bool{false, true} {
+		res := callTool(t, BuildBridgeServer(dial), "git-push", map[string]any{"server": "vis", "remote": "/srv/app", "create": create})
+		if !res.IsError || !strings.Contains(text(res), "git-push 2/2") || !strings.Contains(text(res), "terminal") ||
+			strings.Contains(text(res), "now contains") || strings.Contains(text(res), "created /srv/app") {
+			t.Errorf("create=%v: %v %q", create, res.IsError, text(res))
+		}
 	}
 }
 
