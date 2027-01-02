@@ -31,6 +31,9 @@ func NotificationText(r hubapi.Request) (title, body string) {
 	if r.Secrets != nil {
 		title = "AI asks for secrets"
 	}
+	if r.Ports != nil {
+		title = "AI wants to open ports"
+	}
 	full := []rune(DisplayText(r.Server) + ": " + DisplayText(r.Command))
 	if len(full) > 120 {
 		return title, string(full[:120]) + "…"

@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -36,6 +37,13 @@ type liveTunnel struct {
 	fwd     *tunnel.Forward
 	notify  *time.Timer   // pending conns-only tunnels.state
 	ended   chan struct{} // closed by endTunnel
+	stack   string        // the Stack's folder for one the AI asked for, never saved; "" for a saved one
+}
+
+// record starts an audit record of lt.
+func (lt *liveTunnel) record(phase string) broker.TunnelRecord {
+	return broker.TunnelRecord{Phase: phase, Server: lt.server, Target: lt.target, ID: lt.def.ID, TunnelKind: lt.def.Kind,
+		Listen: listenAddr(lt.def), To: toAddr(lt.def), Dir: lt.stack}
 }
 
 // active is a tunnel that runs, or will unless it is stopped. The caller
@@ -58,6 +66,11 @@ type tunnelSet struct {
 	sink    func(tunnelState)
 	sinkGen uint64
 
+	// For openPorts (stackports.go): a turn per server, and counts of what
+	// ended a server's tunnels, or one Stack's, while it opened ports.
+	opening map[string]chan struct{}
+	cuts    map[string]int // by server, and by server + "\x00" + dir
+
 	tick, retryFirst time.Duration // see tunnelretry.go
 }
 
@@ -67,10 +80,13 @@ type tunnelState struct {
 	Status string `json:"status"`
 	Error  string `json:"error,omitempty"`
 	Conns  int    `json:"conns"`
+	// Set for a Stack tunnel, which no tunnels.list the app has may name yet.
+	Stack  string         `json:"stack,omitempty"`
+	Tunnel *config.Tunnel `json:"tunnel,omitempty"`
 }
 
 func newTunnelSet() *tunnelSet {
-	return &tunnelSet{live: map[string]*liveTunnel{}, redial: map[string]*redialState{}, waiters: map[*ssh.Client]chan struct{}{}, tick: tunnelTick, retryFirst: tunnelRetryFirst}
+	return &tunnelSet{live: map[string]*liveTunnel{}, redial: map[string]*redialState{}, opening: map[string]chan struct{}{}, cuts: map[string]int{}, waiters: map[*ssh.Client]chan struct{}{}, tick: tunnelTick, retryFirst: tunnelRetryFirst}
 }
 
 // clientDone returns a channel closed when client.Wait returns, starting the
@@ -99,6 +115,10 @@ func (lt *liveTunnel) state() tunnelState {
 	st := tunnelState{Server: lt.server, ID: lt.def.ID, Status: lt.status, Error: lt.err}
 	if lt.fwd != nil && lt.status == "running" {
 		st.Conns = lt.fwd.Conns()
+	}
+	if lt.stack != "" {
+		def := lt.def
+		st.Stack, st.Tunnel = lt.stack, &def
 	}
 	return st
 }
@@ -195,8 +215,9 @@ func (h *Hub) endTunnel(lt *liveTunnel, reason string) {
 	if auditReason == "" {
 		auditReason = "stopped"
 	}
-	h.auditTunnel(broker.TunnelRecord{Phase: "end", Server: lt.server, Target: lt.target, ID: lt.def.ID,
-		TunnelKind: lt.def.Kind, Listen: listenAddr(lt.def), To: toAddr(lt.def), Conns: conns, Reason: auditReason})
+	r := lt.record("end")
+	r.Conns, r.Reason = conns, auditReason
+	h.auditTunnel(r)
 	ts.emit(lt.server, lt.def.ID)
 }
 
@@ -213,16 +234,11 @@ func startCutOff(lt *liveTunnel) error {
 // endServer ends every running tunnel of server with reason. Callers run it
 // before closing the server's connection, as with file jobs.
 func (h *Hub) endServerTunnels(server, reason string) {
-	h.tunnels.mu.Lock()
-	var lts []*liveTunnel
-	for _, lt := range h.tunnels.live {
-		if lt.server == server {
-			lts = append(lts, lt)
-		}
-	}
-	h.tunnels.mu.Unlock()
-	for _, lt := range lts {
+	for _, lt := range h.tunnels.cut(server, func(lt *liveTunnel) bool { return lt.server == server }) {
 		h.endTunnel(lt, reason)
+		if lt.stack != "" { // its row is nowhere else, and nobody can start it again
+			h.forgetTunnel(lt)
+		}
 	}
 }
 
@@ -293,6 +309,7 @@ type tunnelView struct {
 	Status string `json:"status"`
 	Error  string `json:"error,omitempty"`
 	Conns  int    `json:"conns"`
+	Stack  string `json:"stack,omitempty"` // a Stack tunnel's folder; "" for a saved tunnel
 }
 
 func (h *Hub) listTunnels() []tunnelView {
@@ -316,6 +333,16 @@ func (h *Hub) listTunnels() []tunnelView {
 		}
 		out = append(out, v)
 	}
+	saved := len(out)
+	for _, lt := range h.tunnels.live {
+		if lt.stack != "" {
+			st := lt.state()
+			out = append(out, tunnelView{Server: lt.server, Tunnel: lt.def, Status: st.Status, Error: st.Error, Conns: st.Conns, Stack: lt.stack})
+		}
+	}
+	slices.SortFunc(out[saved:], func(a, b tunnelView) int {
+		return cmp.Or(cmp.Compare(a.Server, b.Server), cmp.Compare(a.Stack, b.Stack), cmp.Compare(a.ListenPort, b.ListenPort))
+	})
 	return out
 }
 
@@ -448,12 +475,24 @@ func (h *Hub) StartTunnel(server, id string) error {
 	if !ok {
 		return errors.New("tunnel not found")
 	}
+	return h.startTunnel(server, def, "", 0, dc)
+}
+
+// startTunnel is StartTunnel for a resolved server; stack is "" for a saved
+// tunnel, and cuts is what cutsOf said before dc was resolved. nil also
+// answers for one stopped while it started.
+func (h *Hub) startTunnel(server string, def config.Tunnel, stack string, cuts int, dc sshx.DialConfig) error {
+	id := def.ID
 	key := tunnelKey(server, id)
-	lt := &liveTunnel{server: server, def: def, target: target(dc), hostKey: dc.HostKey, status: "starting", ended: make(chan struct{})}
+	lt := &liveTunnel{server: server, def: def, target: target(dc), hostKey: dc.HostKey, status: "starting", ended: make(chan struct{}), stack: stack}
 	h.tunnels.mu.Lock()
 	if cur := h.tunnels.live[key]; cur != nil && cur.active() {
 		h.tunnels.mu.Unlock()
 		return errors.New("the tunnel is already running")
+	}
+	if stack != "" && h.tunnels.cutsOfLocked(server, stack) != cuts {
+		h.tunnels.mu.Unlock()
+		return errPortsCut
 	}
 	h.tunnels.live[key] = lt
 	h.tunnels.mu.Unlock()
@@ -480,8 +519,9 @@ func (h *Hub) StartTunnel(server, id string) error {
 		if detail != nil {
 			reason = detail.Error()
 		}
-		h.auditTunnel(broker.TunnelRecord{Phase: "end", Server: server, Target: lt.target, ID: id,
-			TunnelKind: def.Kind, Listen: listenAddr(def), To: toAddr(def), Reason: reason})
+		r := lt.record("end")
+		r.Reason = reason
+		h.auditTunnel(r)
 		h.tunnels.emit(server, id)
 		return errors.New(msg)
 	}
@@ -597,8 +637,7 @@ func (h *Hub) tunnelUp(lt *liveTunnel, fwd *tunnel.Forward, from string) (up boo
 	}
 	lt.fwd, lt.status, lt.err = fwd, "running", ""
 	ts.mu.Unlock()
-	h.auditTunnel(broker.TunnelRecord{Phase: "start", Server: lt.server, Target: lt.target, ID: lt.def.ID,
-		TunnelKind: lt.def.Kind, Listen: listenAddr(lt.def), To: toAddr(lt.def)})
+	h.auditTunnel(lt.record("start"))
 	ts.emit(lt.server, lt.def.ID)
 	return true, nil
 }
@@ -609,6 +648,26 @@ func (h *Hub) StopTunnel(server, id string) {
 	h.tunnels.mu.Unlock()
 	if lt != nil {
 		h.endTunnel(lt, "")
+		if lt.stack != "" {
+			h.forgetTunnel(lt) // one that ended by itself: Stop clears its row
+		}
+	}
+}
+
+// forgetTunnel drops lt's entry once it has ended with an error.
+func (h *Hub) forgetTunnel(lt *liveTunnel) {
+	ts := h.tunnels
+	key := tunnelKey(lt.server, lt.def.ID)
+	ts.evMu.Lock()
+	defer ts.evMu.Unlock()
+	ts.mu.Lock()
+	gone := ts.live[key] == lt && !lt.active()
+	if gone {
+		delete(ts.live, key)
+	}
+	ts.mu.Unlock()
+	if gone {
+		ts.emit(lt.server, lt.def.ID)
 	}
 }
 

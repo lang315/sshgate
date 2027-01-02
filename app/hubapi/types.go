@@ -1,4 +1,4 @@
-// Package hubapi is the typed side of sshgate hub's UI door (protocol 18)
+// Package hubapi is the typed side of sshgate hub's UI door (protocol 19)
 // that the desktop app's screens use.
 package hubapi
 
@@ -62,6 +62,7 @@ type Request struct {
 	Stdin       string    `json:"stdin,omitempty"`
 	Transfer    *Transfer `json:"transfer,omitempty"`
 	Secrets     *Secrets  `json:"secrets,omitempty"`
+	Ports       *Ports    `json:"ports,omitempty"`
 	Sudo        bool      `json:"sudo"`
 	TimeoutSec  int       `json:"timeoutSec"`
 	ReceivedAt  time.Time `json:"receivedAt"`
@@ -72,6 +73,19 @@ type Request struct {
 type Secrets struct {
 	Path string   `json:"path"`
 	Keys []string `json:"keys"`
+}
+
+// Ports is an AI's request to open a Stack's ports on this machine: Dir is
+// the Stack's folder on the server.
+type Ports struct {
+	Dir   string        `json:"dir"`
+	Ports []PortForward `json:"ports"`
+}
+
+// PortForward is 127.0.0.1:Local here to 127.0.0.1:Remote on the server.
+type PortForward struct {
+	Local  int `json:"local"`
+	Remote int `json:"remote"`
 }
 
 // Transfer is an AI file transfer; Local paths are relative to Root.
@@ -273,22 +287,28 @@ type Tunnel struct {
 // TunnelState is tunnels.state: Status is "stopped", "starting",
 // "running", "reconnecting" (its connection dropped; Error says what it
 // waits for) or "error" (Error says why); Conns counts the open connections
-// of a running tunnel.
+// of a running tunnel. Stack and Tunnel are set for a Stack tunnel, one an
+// AI asked for: the list read last may not have it.
 type TunnelState struct {
-	Server string `json:"server"`
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Error  string `json:"error,omitempty"`
-	Conns  int    `json:"conns"`
+	Server string  `json:"server"`
+	ID     string  `json:"id"`
+	Status string  `json:"status"`
+	Error  string  `json:"error,omitempty"`
+	Conns  int     `json:"conns"`
+	Stack  string  `json:"stack,omitempty"`
+	Tunnel *Tunnel `json:"tunnel,omitempty"`
 }
 
-// TunnelView is one row of tunnels.list: a saved tunnel and its state.
+// TunnelView is one row of tunnels.list: a tunnel and its state. Stack is
+// "" for a saved tunnel, else the folder on the server whose ports an AI
+// asked to open; that one is not saved and can only be stopped.
 type TunnelView struct {
 	Server string `json:"server"`
 	Tunnel
 	Status string `json:"status"`
 	Error  string `json:"error,omitempty"`
 	Conns  int    `json:"conns"`
+	Stack  string `json:"stack,omitempty"`
 }
 
 // AuditQuery is audit.read's params: records older than Before (0 is from

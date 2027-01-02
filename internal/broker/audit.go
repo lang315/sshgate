@@ -90,19 +90,27 @@ type FileRecord struct {
 	Redacted    map[string]int `json:"redacted,omitempty"` // their kinds, summed; never a value
 }
 
-// TunnelRecord is an audit line for a port forward: one at start, one at end.
+// TunnelRecord is an audit line for a port forward: one at start, one at end,
+// and one for each AI request to open ports that was decided or expired.
 type TunnelRecord struct {
 	Time       time.Time `json:"time"`
 	Kind       string    `json:"kind"`  // always "tunnel"
-	Phase      string    `json:"phase"` // start, end
+	Phase      string    `json:"phase"` // start, end, request
 	Server     string    `json:"server"`
 	Target     string    `json:"target"` // user@host:port
-	ID         string    `json:"id"`
-	TunnelKind string    `json:"tunnelKind"` // local, remote, dynamic
-	Listen     string    `json:"listen"`
+	ID         string    `json:"id,omitempty"`
+	TunnelKind string    `json:"tunnelKind,omitempty"` // local, remote, dynamic
+	Listen     string    `json:"listen,omitempty"`
 	To         string    `json:"to,omitempty"`
 	Conns      int       `json:"conns,omitempty"` // end: connections served
 	Reason     string    `json:"reason,omitempty"`
+
+	Dir         string   `json:"dir,omitempty"`   // a Stack tunnel's folder on the server (spec 2027-01-02)
+	Ports       []string `json:"ports,omitempty"` // request: as asked for
+	Client      string   `json:"client,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Outcome     string   `json:"outcome,omitempty"` // request: exec's outcome values
+	WaitMs      int64    `json:"waitMs,omitempty"`
 }
 
 // Audit appends one JSON object per line. Output content is never part of a
@@ -265,8 +273,8 @@ const (
 )
 
 // ReadQuery selects records for Read. Kinds and Outcomes together pick a
-// union: a record passes if its kind is in Kinds, or it is an exec record
-// whose outcome is in Outcomes; both empty passes every record. Server and
+// union: a record passes if its kind is in Kinds, or its outcome,
+// which exec records and AI requests have, is in Outcomes; both empty passes every record. Server and
 // Text then narrow that.
 type ReadQuery struct {
 	Before   int      `json:"before"`   // only seq < Before; 0 means from the newest
@@ -359,7 +367,7 @@ func (q ReadQuery) match(f fields, line []byte, text string) bool {
 	if slices.Contains(q.Kinds, kind) {
 		return true
 	}
-	return (kind == "exec" || kind == "file" && f.Outcome != "") && slices.ContainsFunc(q.Outcomes, f.outcomeIs)
+	return (kind == "exec" || (kind == "file" || kind == "tunnel") && f.Outcome != "") && slices.ContainsFunc(q.Outcomes, f.outcomeIs)
 }
 
 // linesBackward calls fn with each line in the first size bytes of r, last

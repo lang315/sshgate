@@ -4,7 +4,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/lang315/sshgate/internal/broker"
 	"github.com/lang315/sshgate/internal/tunnel"
 	"golang.org/x/crypto/ssh"
 )
@@ -57,8 +56,9 @@ func (h *Hub) tunnelDropped(lt *liveTunnel) bool {
 	lt.fwd, lt.status, lt.err = nil, "reconnecting", noteConnLost
 	ts.mu.Unlock()
 	fwd.Close()
-	h.auditTunnel(broker.TunnelRecord{Phase: "end", Server: lt.server, Target: lt.target, ID: lt.def.ID,
-		TunnelKind: lt.def.Kind, Listen: listenAddr(lt.def), To: toAddr(lt.def), Conns: fwd.Total(), Reason: noteConnLost + ", reconnecting"})
+	r := lt.record("end")
+	r.Conns, r.Reason = fwd.Total(), noteConnLost+", reconnecting"
+	h.auditTunnel(r)
 	ts.emit(lt.server, lt.def.ID)
 	return true
 }
@@ -141,7 +141,11 @@ func (h *Hub) endDropped(server, reason string) {
 // redialTunnel is one attempt, on the server lt started on or not at all.
 func (h *Hub) redialTunnel(lt *liveTunnel) (*ssh.Client, *tunnel.Forward, *tunnelFail) {
 	_ = h.Reload()
-	dc, err := h.resolveForTerm(lt.server)
+	resolve := h.resolveForTerm
+	if lt.stack != "" { // opened for the AI: only while it may use the server
+		resolve = h.resolveForAI
+	}
+	dc, err := resolve(lt.server)
 	switch {
 	case errors.Is(err, ErrLocked):
 		return nil, nil, &tunnelFail{msg: err.Error(), retry: true}

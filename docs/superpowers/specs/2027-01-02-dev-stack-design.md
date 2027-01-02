@@ -93,7 +93,7 @@ The code is shared, with two differences:
 
 Two request-only methods on the MCP door, strict params. An older hub answers "method not found", and the bridge says to restart the app.
 
-**`openPorts {requestId, client, server, dir, ports: [{local, remote}], description}`**, cancelled by `requestId`:
+**`openPorts {requestId, client, server, dir, ports, description}`** (`ports` as in the configuration), cancelled by `requestId`:
 
 1. `resolveForAI` (strict: `ErrLocked` under soft lock too), then validate again: the hub does not trust the bridge. `autoStart` is never called.
 2. If the Stack, identified by `server` and `dir`, already has exactly these ports running or reconnecting, answer at once. Nothing new is granted.
@@ -101,7 +101,7 @@ Two request-only methods on the MCP door, strict params. An older hub answers "m
 4. After approval: check ctx, resolve again, refuse with `ErrServerChanged` when the target or host key changed.
 5. Make the Stack's ports exactly this list: keep the ones already open, close the others, open the rest. If one cannot open, close those this call opened and name the port in the error.
 
-**`closePorts {client, server, dir}`** closes the Stack's tunnels. It needs no approval and works while locked, as `tunnels.stop` does: it only takes access away.
+**`closePorts {server, dir}`** closes the Stack's tunnels. It needs no approval and works while locked, as `tunnels.stop` does: it only takes access away.
 
 **Limits on what the AI can ask for.** Local tunnels only. The listener is `127.0.0.1` and the target is always `127.0.0.1` on the server; neither is a parameter, so a Dev host cannot be used to reach other machines on its network.
 

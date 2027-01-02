@@ -149,6 +149,10 @@ func TestAuditRowViewFileAndTunnel(t *testing.T) {
 	if !reflect.DeepEqual(v.Badges, []Badge{{"start", "plain"}}) || v.Main != "127.0.0.1:5433 → db:5432" {
 		t.Errorf("tunnel %+v", v)
 	}
+	v = AuditRowView(rec(t, `{"kind":"tunnel","server":"box","phase":"request","dir":"/srv/app","ports":["5432","8080:80"],"outcome":"denied","waitMs":2000}`), auditNow)
+	if v.Main != "open 5432, 8080:80 for /srv/app" || !v.Alert || len(v.Badges) != 2 || v.Badges[1].Text != "denied" || len(v.Side) != 1 || v.Side[0] != "wait 2 s" {
+		t.Errorf("port request %+v", v)
+	}
 	if m := AuditRowView(rec(t, `{"kind":"tunnel","phase":"end","listen":"127.0.0.1:1080"}`), auditNow).Main; m != "127.0.0.1:1080 SOCKS5" {
 		t.Errorf("socks %q", m)
 	}

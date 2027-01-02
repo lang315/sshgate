@@ -37,6 +37,7 @@ Each area has a rule file that loads by itself when Claude reads or edits a file
 - Touch ID unlock and the `sshgate-touchid` helper: `.claude/rules/touchid.md`
 - `files.*` and transfer/delete jobs: `.claude/rules/files.md`
 - `tunnels.*`: `.claude/rules/tunnels.md`
+- `openPorts`, `closePorts`, Stack tunnels: `.claude/rules/stack-ports.md`
 - `keys.*` and the Keychain view: `.claude/rules/keychain.md`
 - `inbound.*`, `sshgate inbound`, the Inbound view: `.claude/rules/inbound.md`
 - `audit.jsonl`, `audit.read`, `audit.appended`: `.claude/rules/audit.md`
