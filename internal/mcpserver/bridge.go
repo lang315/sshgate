@@ -247,12 +247,16 @@ func (d bridgeDoor) sendBundle(ctx context.Context, req *mcp.CallToolRequest, se
 	return res
 }
 
-// exec runs one command; a nil result means it ran and out is filled.
+// exec runs one command; a nil result means it ran and out is filled. Send to
+// tab, which the hub answers with exit code 0, is an error here: nothing ran.
 func (d bridgeDoor) exec(ctx context.Context, req *mcp.CallToolRequest, server, command, description string, timeoutSec int) (out execOut, res *mcp.CallToolResult) {
 	res, _ = d.with(ctx, func(c *rpc.Client) (*mcp.CallToolResult, error) {
 		return callHub(ctx, req, c, "exec", map[string]any{"requestId": randID(), "client": clientName(req), "server": server,
 			"command": command, "description": description, "timeoutSec": timeoutSec}, &out, ""), nil
 	})
+	if res == nil && out.Stdout == SentToTabText {
+		res = textErr(fmt.Sprintf("no result: %q was sent to the human's terminal instead of running here; ask the user what happened", description))
+	}
 	return out, res
 }
 

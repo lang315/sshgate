@@ -169,9 +169,6 @@ func (d bridgeDoor) checkout(ctx context.Context, req *mcp.CallToolRequest, serv
 	if r != nil {
 		return b, r
 	}
-	if out.Stdout == SentToTabText {
-		return b, textErr(failed + ": the checkout was sent to the human's terminal")
-	}
 	if out.ExitCode != 0 {
 		return b, textErr(failed + ": the checkout failed\n" + layoutExec(out.ExitCode, out.Stdout, out.Stderr, out.Redacted) +
 			"\nhint: it only uses a folder it made itself; if " + dir + " already exists, name another dir in .sshgate-" + kind + ".json" + hint)
@@ -226,9 +223,6 @@ func (d bridgeDoor) runCI(ctx context.Context, req *mcp.CallToolRequest, in brid
 	out, r := d.exec(ctx, req, in.Server, runIn(c.Dir, c.Command), step(3), c.TimeoutSec)
 	if r != nil {
 		return r
-	}
-	if out.Stdout == SentToTabText {
-		return textErr("no CI result: the command was sent to the human's terminal")
 	}
 	return textOK(layoutCI(in.Server, b, out))
 }

@@ -98,9 +98,6 @@ func (d bridgeDoor) devUp(ctx context.Context, req *mcp.CallToolRequest, in brid
 	if r != nil {
 		return textErr("`up` did not finish on " + where + ": " + text0(r) + "\nnote: no port was opened by this run" + earlierPorts)
 	}
-	if out.Stdout == SentToTabText {
-		return textErr("no result: `up` was sent to the human's terminal\nnote: no port was opened by this run" + earlierPorts)
-	}
 	ran := layoutExec(out.ExitCode, out.Stdout, out.Stderr, out.Redacted)
 	if out.ExitCode != 0 {
 		return textErr("`up` failed on " + where + "\n" + ran + "\nnote: no port was opened by this run" + earlierPorts)
@@ -137,9 +134,6 @@ func (d bridgeDoor) devDown(ctx context.Context, req *mcp.CallToolRequest, in br
 	out, r := d.exec(ctx, req, in.Server, planDown(c.Dir, c.Down), "dev-down: "+in.Description, 600)
 	if r != nil {
 		return textErr(open + text0(r))
-	}
-	if out.Stdout == SentToTabText {
-		return textErr(open + "`down` was sent to the human's terminal")
 	}
 	ran := layoutExec(out.ExitCode, out.Stdout, out.Stderr, out.Redacted)
 	if out.ExitCode != 0 {
