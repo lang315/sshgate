@@ -139,4 +139,10 @@ func TestRegistrySupersede(t *testing.T) {
 	if r.Get("x", now) != fresh || fresh.retired.Load() {
 		t.Fatal("the new connection was dropped")
 	}
+	other := now
+	other.Password = "changed outside the hub"
+	r.Get("x", other)
+	if !fresh.retired.Load() {
+		t.Fatal("a replaced manager can still dial")
+	}
 }

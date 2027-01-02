@@ -86,6 +86,16 @@ func (r *Registry) Close(name string) {
 	}
 }
 
+// Drop is Close for the caller's own manager: one registered since stays.
+func (r *Registry) Drop(name string, mgr *Manager) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	mgr.retire()
+	if r.m[name] == mgr {
+		delete(r.m, name)
+	}
+}
+
 // CloseStale is Close, but only for a manager older than the last Supersede:
 // one opened since has the new settings.
 func (r *Registry) CloseStale(name string) {

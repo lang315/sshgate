@@ -51,16 +51,14 @@ func TestServerChangeStopsWorkThatIsJustStarting(t *testing.T) {
 			if err := fx.h.startTunnel("fs", config.Tunnel{ID: "t", Kind: "local", ListenPort: 1, TargetHost: "h", TargetPort: 1}, "", 0, dc); err == nil || err.Error() != "server changed" {
 				t.Errorf("tunnel: %v", err)
 			}
+			if _, _, fail := fx.h.connectTunnel(config.Tunnel{ID: "t", Kind: "local", ListenPort: 1}, "fs", dc); fail == nil || !fail.retry {
+				t.Errorf("a reconnecting tunnel gives up instead of reading the server again: %+v", fail)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			if _, err := fx.h.executor("fs", dc).Exec(ctx, "id"); !errors.Is(forAI(err), ErrServerChanged) {
 				t.Errorf("exec: %v", err)
 			}
 			cancel()
-			trust := dc
-			trust.HostKey, trust.HostKeyAlgo = "SHA256:abc", "ssh-ed25519"
-			if err := fx.h.recordTrust("fs", trust); err == nil {
-				t.Error("a key confirmed for the old server was pinned")
-			}
 		})
 	}
 }
@@ -77,20 +75,19 @@ func TestServerChangeLeavesNewWorkAlone(t *testing.T) {
 	if err := serverChanges(fx)["edit"](); err != nil {
 		t.Fatal(err)
 	}
-	// The edit dropped the pin with the user; put it back as a trusted open would.
 	now, err := fx.h.resolveForTerm("fs")
 	if err != nil {
 		t.Fatal(err)
 	}
-	now.HostKey, now.HostKeyAlgo = old.HostKey, old.HostKeyAlgo
 	mgr := fx.h.Registry().Get("fs", now)
 	c, err := mgr.SFTP()
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = fx.h.Registry().Get("fs", old)
+	fx.h.endServerWork("fs") // the edit's own clean-up, running after the new open
 	if _, err := c.Getwd(); err != nil {
-		t.Errorf("a late start with the old settings closed the new connection: %v", err)
+		t.Errorf("a late start or the clean-up closed the new connection: %v", err)
 	}
 	if fx.h.Registry().Get("fs", now) != mgr {
 		t.Error("the new connection was replaced")
@@ -121,5 +118,67 @@ func TestServerChangeDeniesPending(t *testing.T) {
 		if err := <-c; !errors.As(err, &d) {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// A key the user confirmed for a server they then changed is not pinned, and
+// the failed open closes its own connection, not one opened since.
+func TestTrustedOpenOvertakenByAnEdit(t *testing.T) {
+	fx, _ := aiFiles(t)
+	t.Cleanup(fx.h.Close)
+	dc, err := fx.h.resolveForTerm("new") // unpinned
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc.HostKey, dc.HostKeyAlgo = fx.srv.Fingerprint(), "ssh-ed25519"
+	late := fx.h.Registry().Get("new", dc)
+	if _, err := late.SFTP(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := config.Load(fx.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := f.FindServer("new")
+	if err := fx.h.SaveServer("new", config.ServerInput{Name: "new", Host: s.Host, Port: s.Port, User: "other", Auth: s.Auth, KeyPath: s.KeyPath}); err != nil {
+		t.Fatal(err)
+	}
+	now, err := fx.h.resolveForTerm("new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now.HostKey, now.HostKeyAlgo = dc.HostKey, dc.HostKeyAlgo
+	mgr := fx.h.Registry().Get("new", now)
+	c, err := mgr.SFTP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.h.recordTrust("new", dc); !errors.Is(err, sshx.ErrConfigChanged) {
+		t.Errorf("recordTrust: %v", err)
+	}
+	fx.h.Registry().Drop("new", late)
+	if _, err := c.Getwd(); err != nil || fx.h.Registry().Get("new", now) != mgr {
+		t.Errorf("the late open closed the new connection: %v", err)
+	}
+}
+
+// Under soft lock a run resolves with the key kept for it; what it resolves
+// must connect on a server that was edited before.
+func TestSoftLockedRunConnectsAfterAnEdit(t *testing.T) {
+	fx, _ := aiFiles(t)
+	t.Cleanup(fx.h.Close)
+	if err := serverChanges(fx)["edit"](); err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.h.SetAutoAllow("fs", "15m"); err != nil {
+		t.Fatal(err)
+	}
+	softLockForTest(fx.h)
+	dc, err := fx.h.resolveForAuto("fs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.h.Registry().Get("fs", dc).SFTP(); err != nil {
+		t.Fatal(err)
 	}
 }

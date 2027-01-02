@@ -591,8 +591,8 @@ func (h *Hub) connectTunnel(def config.Tunnel, server string, dc sshx.DialConfig
 	return client, fwd, nil
 }
 
-// networkError is a dial that failed on the way to the server, or that an
-// edit of the server cut short. A refused login is not one.
+// networkError is a dial that failed on the way to the server. A refused
+// login is not one.
 func networkError(err error) bool {
 	var login *sshx.LoginError
 	if errors.As(err, &login) {

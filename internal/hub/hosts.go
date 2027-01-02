@@ -385,7 +385,8 @@ var recordHostKey = config.RecordHostKey
 
 // recordTrust pins the key a trusted open just verified. The write is
 // skipped, and the open fails, if the server got a pin or moved to another
-// host or port while the dial ran, or the vault got locked.
+// host or port while the dial ran, if the user changed the server in any other
+// way that ends its work, or if the vault got locked.
 func (h *Hub) recordTrust(name string, dc sshx.DialConfig) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
