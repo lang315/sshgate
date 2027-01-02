@@ -3,6 +3,8 @@ package hub
 import (
 	"slices"
 	"sync"
+
+	"github.com/lang315/sshgate/internal/broker"
 )
 
 // maxCommandNotes bounds the notes of commandNote waiting for a slow reader;
@@ -84,6 +86,32 @@ func (n *noteQueue) unlock() {
 	n.locked = false
 	n.q = slices.DeleteFunc(n.q, func(m queuedNote) bool { return m.method == "locked" })
 	n.change.Broadcast() // a flush may wait for what was just dropped
+}
+
+// approval adds the note of a broker event. A request decided before its
+// "pending" went out is dropped with it: the app never knew of it, and an AI
+// client cannot fill the hub's memory behind an app that stopped reading.
+func (n *noteQueue) approval(e broker.Event) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if e.Kind == "pending" {
+		n.addLocked("pending", pendingNote{e.Request})
+		return
+	}
+	i := slices.IndexFunc(n.q, func(m queuedNote) bool {
+		p, ok := m.params.(pendingNote)
+		return ok && p.Request.ID == e.Request.ID
+	})
+	if i < 0 {
+		n.addLocked("decided", map[string]any{"request": e.Request, "decision": e.Decision})
+		return
+	}
+	n.q = slices.Delete(n.q, i, i+1)
+	n.change.Broadcast() // a flush may wait for it
+}
+
+type pendingNote struct {
+	Request broker.Request `json:"request"`
 }
 
 // run writes the notes with send until close.

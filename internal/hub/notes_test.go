@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -124,41 +125,61 @@ func TestNotesCapCountsOnlyWaitingCommands(t *testing.T) {
 	}
 }
 
-// A request keeps its place in the broker until the app was told of it, so an
-// AI client cannot fill the hub's memory behind an app that stopped reading.
-func TestAStalledAppBoundsTheRequestsWaiting(t *testing.T) {
+// An app that stopped reading keeps no cancelled request pending, which would
+// hold off the idle lock, and leaves none of them in the hub's memory.
+func TestAStalledAppKeepsNoRequestAndNoKey(t *testing.T) {
 	h, _ := newHub(t, &fakeExec{})
 	uiR, hubW := io.Pipe()
 	hubR, uiW := io.Pipe()
 	go ServeUIDoor(context.Background(), h, hubR, hubW)
 	t.Cleanup(func() { uiR.Close(); uiW.Close(); hubW.Close() })
-	waitAuditSink(t, h)
-	go io.WriteString(uiW, `{"jsonrpc":"2.0","id":1,"method":"hello"}`+"\n") // its reply is never read: the pipe is stuck
-	refused := 0
-	for range 20 {
-		done := make(chan error, 1)
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-			defer cancel()
-			_, err := h.Exec(ctx, ExecRequest{Client: "c", Server: "vis", Command: "id"})
-			done <- err
-		}()
-		select {
-		case err := <-done:
-			if !errors.Is(err, broker.ErrTooManyPending) {
-				t.Fatalf("a request ended untold: %v", err)
+	// The write returns once the door serves; its reply is never read, so the pipe is stuck.
+	if _, err := io.WriteString(uiW, `{"jsonrpc":"2.0","id":1,"method":"hello"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20 {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+			if _, err := h.Exec(ctx, ExecRequest{Client: "c", Server: "vis", Command: "id"}); err == nil || errors.Is(err, broker.ErrTooManyPending) {
+				t.Errorf("want a cancelled request, got %v", err)
 			}
-			refused++
-		case <-time.After(200 * time.Millisecond): // cancelled long ago, and still in its place
+			cancel()
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a cancelled request waits for the app")
+	}
+	approvals := 0
+	for _, m := range queued(h.notes.Load()) {
+		if m == "pending" || m == "decided" {
+			approvals++
 		}
 	}
-	if refused != 15 {
-		t.Fatalf("%d of 20 refused, want all but the broker's 5", refused)
+	if approvals > 1 { // the first "pending" may be the note being written
+		t.Fatalf("%d approval notes wait", approvals)
 	}
-	h.notes.Load().mu.Lock()
-	defer h.notes.Load().mu.Unlock()
-	if n := len(h.notes.Load().q); n > 6 {
-		t.Fatalf("%d notes wait", n)
+	if h.lockIfIdle(0); !h.Locked() {
+		t.Fatal("the idle lock did not zero the key")
+	}
+}
+
+// The record of a soft lock is on disk before the app is told of the lock.
+func TestSoftLockIsAuditedBeforeItsNote(t *testing.T) {
+	h, _ := newHub(t, &fakeExec{})
+	if err := h.SetAutoAllow("vis", "15m"); err != nil {
+		t.Fatal(err)
+	}
+	n, release := h.openNotes() // nobody writes its notes
+	defer release()
+	records := 0
+	h.o.Audit.OnAppend(func(int, json.RawMessage) { records++; wantQueued(t, n) })
+	h.LockKeepAuto()
+	if wantQueued(t, n, "locked"); records != 1 {
+		t.Fatalf("%d records", records)
 	}
 }
 

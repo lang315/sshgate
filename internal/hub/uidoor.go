@@ -87,17 +87,7 @@ func ServeUIDoor(ctx context.Context, h *Hub, r io.Reader, w io.Writer) error {
 	notes, closeNotes := h.openNotes()
 	defer closeNotes()
 	go notes.run(func(method string, params any) { _ = s.Notify(method, params) })
-	release := h.setEventSink(func(e broker.Event) {
-		switch e.Kind {
-		case "pending":
-			notes.add("pending", map[string]any{"request": e.Request})
-		case "decided":
-			notes.add("decided", map[string]any{"request": e.Request, "decision": e.Decision})
-		}
-		// Wait, as the broker expects: a request keeps its slot until the app
-		// was told, so a stalled app leaves at most the broker's few waiting.
-		notes.flush()
-	})
+	release := h.setEventSink(notes.approval)
 	defer release()
 	// req registers a request that counts as UI activity for the idle
 	// auto-lock. status does not: the desktop app polls it.
